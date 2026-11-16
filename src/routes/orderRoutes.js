@@ -25,7 +25,7 @@ const {
 } = require('../services/orderService');
 const { emailAutoConfirmationEnabled, bankReceiptIssue } = require('../services/mailboxService');
 
-function createOrderRoutes({ store, auth, triggerBankingPoller }) {
+function createOrderRoutes({ store, auth, triggerBankingPoller, paytmService }) {
   const router = express.Router();
 
   router.post('/api/orders', auth.requireAuth, async (req, res, next) => {
@@ -367,6 +367,63 @@ function createOrderRoutes({ store, auth, triggerBankingPoller }) {
       }
 
       if (order.payableAmount === undefined) order.payableAmount = order.amount;
+
+      if (order.status === 'PENDING' && seller?.paytmAutomation?.enabled && paytmService && !order.dynamicUpiPayload) {
+        try {
+          const { decryptSecret } = require('../config/env');
+          const plainKey = decryptSecret(seller.paytmAutomation.merchantKey);
+          if (plainKey && seller.paytmAutomation.mid) {
+            const dqr = await paytmService.createDynamicQR({
+              mid: seller.paytmAutomation.mid,
+              merchantKey: plainKey,
+              orderId: order.token || order.id,
+              amount: Number(order.payableAmount ?? order.amount),
+              env: seller.paytmAutomation.env || 'production',
+              posId: seller.paytmAutomation.posId || 'ONLINE_POS'
+            });
+            if (dqr?.qrData) {
+              order.dynamicUpiPayload = dqr.qrData;
+              order.dynamicQrCodeId = dqr.qrCodeId;
+              await store.saveOrder(order);
+            }
+          }
+        } catch (dqrErr) {
+          console.warn('[Paytm Dynamic QR Warn]:', dqrErr.message);
+        }
+      }
+
+      if (req.query.track === 'false' && order.status === 'PENDING' && seller?.paytmAutomation?.enabled && paytmService) {
+        try {
+          const { decryptSecret } = require('../config/env');
+          const plainKey = decryptSecret(seller.paytmAutomation.merchantKey);
+          if (plainKey && seller.paytmAutomation.mid) {
+            const statusRes = await paytmService.checkOrderStatus({
+              mid: seller.paytmAutomation.mid,
+              merchantKey: plainKey,
+              orderId: order.token || order.id,
+              env: seller.paytmAutomation.env || 'production'
+            });
+            if (statusRes?.status === 'TXN_SUCCESS') {
+              const incomingPaise = amountInPaise(statusRes.txnAmount);
+              const orderPaise = amountInPaise(order.payableAmount ?? order.amount);
+              if (incomingPaise !== null && incomingPaise === orderPaise) {
+                await store.withTransaction(async tx => {
+                  const fresh = await tx.findOrderByIdentifier(order.id, seller.id);
+                  if (fresh && fresh.status !== 'PAID') {
+                    await settleOrder(tx, fresh, {
+                      utr: statusRes.bankTxnId || statusRes.txnId || null,
+                      method: 'Direct UPI (Paytm Dynamic QR)',
+                      via: 'paytm_status_poll',
+                      reason: 'Paytm Status Check returned TXN_SUCCESS'
+                    });
+                    Object.assign(order, fresh);
+                  }
+                });
+              }
+            }
+          }
+        } catch (_) {}
+      }
 
       const matchedProduct = await store.findMatchingProductForOrder(order.sellerId, {
         productId: order.productId,

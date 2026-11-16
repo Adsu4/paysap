@@ -169,8 +169,14 @@ function sanitizeSellerForRole(seller, role = 'OWNER') {
       delete safe.bankingAutomation.googleOAuth.accessToken;
     }
   }
+  if (safe.paytmAutomation) {
+    safe.paytmAutomation = { ...safe.paytmAutomation };
+    safe.paytmAutomation.hasMerchantKey = Boolean(safe.paytmAutomation.merchantKey);
+    delete safe.paytmAutomation.merchantKey;
+  }
   if (role === 'SALESMAN') {
     delete safe.bankingAutomation;
+    delete safe.paytmAutomation;
     delete safe.salesmen;
     delete safe.googleOAuth;
   }
@@ -282,6 +288,7 @@ function sanitizePublicOrder(order, includeCustomerDetails = false, seller = nul
     paidAt: order.paidAt || null,
     upiId: order.upiId || '',
     upiIntentUrl: order.upiIntentUrl || '',
+    dynamicUpiPayload: order.dynamicUpiPayload || null,
     address: includeCustomerDetails ? (order.address || null) : maskAddress(order.address),
     addressMasked: Boolean(order.address && !includeCustomerDetails),
     customerName: includeCustomerDetails ? (order.customerName || '') : maskName(order.customerName || ''),

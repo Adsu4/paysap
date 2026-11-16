@@ -2664,6 +2664,8 @@ async function loadStoreSettings(showToastOnSuccess = false) {
       history.replaceState(null, '', window.location.pathname + '?tab=settings');
     }
 
+    await loadPaytmSettings();
+
     if (showToastOnSuccess) {
       showToast('⚙️ Store settings loaded');
     }
@@ -3304,6 +3306,86 @@ window.copyStoreWebhookUrl = function() {
   }).catch(() => {
     prompt('Copy Webhook URL:', url);
   });
+};
+
+window.copyPaytmWebhookUrl = function() {
+  const url = `${window.location.origin}/api/webhook/paytm`;
+  navigator.clipboard.writeText(url).then(() => {
+    showToast('📋 Paytm Webhook URL copied! Paste this into Paytm for Business Dashboard.');
+  }).catch(() => {
+    prompt('Copy Paytm Webhook URL:', url);
+  });
+};
+
+async function loadPaytmSettings() {
+  if (currentRole !== 'OWNER') return;
+  try {
+    const res = await fetch('/api/seller/paytm-settings', { headers: getAuthHeaders() });
+    if (!res.ok) return;
+    const data = await res.json();
+    const s = data.settings || {};
+
+    const toggle = document.getElementById('paytmEnableToggle');
+    const label = document.getElementById('paytmEnableLabel');
+    const mid = document.getElementById('paytmMidInput');
+    const key = document.getElementById('paytmKeyInput');
+    const env = document.getElementById('paytmEnvSelect');
+    const posId = document.getElementById('paytmPosIdInput');
+    const webhookText = document.getElementById('paytmWebhookUrlText');
+    const keyHint = document.getElementById('paytmKeyHint');
+
+    if (toggle) {
+      toggle.checked = Boolean(s.enabled);
+      toggle.onchange = () => {
+        if (label) label.textContent = toggle.checked ? 'Enabled' : 'Disabled';
+      };
+    }
+    if (label) label.textContent = s.enabled ? 'Enabled' : 'Disabled';
+    if (mid) mid.value = s.mid || '';
+    if (env) env.value = s.env || 'production';
+    if (posId) posId.value = s.posId || 'ONLINE_POS';
+    if (webhookText) webhookText.textContent = `${window.location.origin}/api/webhook/paytm`;
+    if (key && s.hasMerchantKey) {
+      key.placeholder = '•••••••••••••••• (Saved)';
+      if (keyHint) keyHint.textContent = 'Secret key is securely configured. Leave blank unless updating.';
+    }
+  } catch (err) {
+    console.warn('Failed to load Paytm settings:', err.message);
+  }
+}
+
+window.handleSavePaytmSettings = async function() {
+  const enabled = document.getElementById('paytmEnableToggle')?.checked;
+  const mid = document.getElementById('paytmMidInput')?.value?.trim();
+  const merchantKey = document.getElementById('paytmKeyInput')?.value?.trim();
+  const env = document.getElementById('paytmEnvSelect')?.value || 'production';
+  const posId = document.getElementById('paytmPosIdInput')?.value?.trim() || 'ONLINE_POS';
+
+  if (enabled && !mid) {
+    showToast('⚠️ Please provide your Paytm Merchant ID (MID).');
+    return;
+  }
+
+  try {
+    const payload = { enabled, mid, env, posId };
+    if (merchantKey) payload.merchantKey = merchantKey;
+
+    const res = await fetch('/api/seller/paytm-settings', {
+      method: 'POST',
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      showToast('✅ Paytm settings saved successfully.');
+      await loadPaytmSettings();
+    } else {
+      showToast('⚠️ ' + (data.error || 'Failed to save Paytm settings.'));
+    }
+  } catch (err) {
+    console.error(err);
+    showToast('⚠️ Network error while saving Paytm settings.');
+  }
 };
 
 window.testEmailConnection = async function() {

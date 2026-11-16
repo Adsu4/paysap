@@ -177,15 +177,16 @@ document.addEventListener('DOMContentLoaded', () => {
     const vpa = String(order.upiId || ''); const ref = `REF${order.ref || orderRef(order)}`;
     ['displayVpa', 'displayVpaMobile'].forEach(id => text(id, vpa)); ['displayRefNote', 'displayRefNoteMobile'].forEach(id => text(id, ref));
     const validVpa = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+$/.test(vpa); const amount = Number(order.payableAmount ?? order.amount);
-    // Build from known fields instead of navigating to arbitrary stored URL input.
-    const upi = `upi://pay?${new URLSearchParams({ pa: vpa, pn: order.brandName || 'Store', am: amount.toFixed(2), cu: 'INR', tn: ref, tr: String(order.ref || orderRef(order)) })}`;
+    const hasDynamic = typeof order.dynamicUpiPayload === 'string' && order.dynamicUpiPayload.startsWith('upi://');
+    // Build from known fields instead of navigating to arbitrary stored URL input, or use verified dynamic UPI payload
+    const upi = hasDynamic ? order.dynamicUpiPayload : `upi://pay?${new URLSearchParams({ pa: vpa, pn: order.brandName || 'Store', am: amount.toFixed(2), cu: 'INR', tn: ref, tr: String(order.ref || orderRef(order)) })}`;
     ['btnPayUpiIntent', 'btnPayUpiIntentDesktop'].forEach(id => {
-      if (validVpa && amount > 0) { $(id).href = upi; $(id).removeAttribute('aria-disabled'); }
+      if ((hasDynamic || validVpa) && amount > 0) { $(id).href = upi; $(id).removeAttribute('aria-disabled'); }
       else { $(id).removeAttribute('href'); $(id).setAttribute('aria-disabled', 'true'); }
     });
     text('btnPayUpiIntent', `Pay ${money(amount)} via UPI ↗`);
     try {
-      if (!validVpa || !(amount > 0)) throw new Error('Payment details unavailable');
+      if ((!validVpa && !hasDynamic) || !(amount > 0)) throw new Error('Payment details unavailable');
       const svg = window.QRCode.generateSvg(upi, { colorDark: '#182135', colorLight: '#ffffff', margin: 4 });
       $('qrSvgWrapper').innerHTML = svg; $('qrSvgWrapperMobile').innerHTML = svg;
     } catch { ['qrSvgWrapper', 'qrSvgWrapperMobile'].forEach(id => text(id, 'QR unavailable. Contact the store for help.')); }
