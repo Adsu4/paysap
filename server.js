@@ -21,7 +21,9 @@ function startServer(options = {}) {
       console.error('Failed to initialize data store:', err);
       process.exit(1);
     }
-    mailboxService.startPoller();
+    if (process.env.ENABLE_EMAIL_POLLER === '1') {
+      mailboxService.startPoller();
+    }
     sessionCleanupInterval = setInterval(() => {
       store.cleanupExpiredSessions().catch(err => console.warn('Session cleanup failed:', err.message));
     }, 6 * 60 * 60 * 1000);
