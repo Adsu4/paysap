@@ -1,0 +1,369 @@
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { createApp } = require('../src/app');
+const { JsonStore } = require('../src/storage/jsonStore');
+const { encryptSecret, decryptSecret } = require('../src/config/env');
+const { createZohoPayService } = require('../src/services/zohoPayService');
+const { sanitizePublicOrder, sanitizeSellerForRole } = require('../src/utils/security');
+
+function makeTempStore() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paysap-zoho-'));
+  const store = new JsonStore(dir);
+  return { store, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+}
+
+function buildWebhookSig(rawBody, key, ts = '1734340423138') {
+  const hex = crypto.createHmac('sha256', key).update(`${ts}.${rawBody}`, 'utf8').digest('hex');
+  return `t=${ts},v=${hex}`;
+}
+
+test('ZohoPayService: exchanges refresh token and creates unrestricted sandbox session', async () => {
+  const calls = [];
+  const mockFetch = async (url, options) => {
+    calls.push({ url, options });
+    if (url.includes('accounts.zoho.in/oauth/v2/token')) {
+      return {
+        ok: true,
+        json: async () => ({ access_token: 'zoho_acc_tok_123', expires_in: 3600 })
+      };
+    }
+    if (url.includes('paymentssandbox.zoho.in/api/v1/paymentsessions')) {
+      const body = JSON.parse(options.body);
+      assert.equal(body.amount, '499.50');
+      assert.equal(body.currency, 'INR');
+      assert.equal(body.configurations, undefined, 'Must not restrict away Cards/NetBanking');
+      return {
+        ok: true,
+        json: async () => ({
+          code: 0,
+          message: 'success',
+          payments_session: {
+            payments_session_id: 'ps_sandbox_001',
+            amount: '499.50',
+            currency: 'INR',
+            expiry_time: Date.now() + 900000
+          }
+        })
+      };
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const zoho = createZohoPayService({ fetchImpl: mockFetch });
+  const session = await zoho.createPaymentSession({
+    accountId: '105078477',
+    clientId: '1000.CID',
+    clientSecret: 'CSEC',
+    refreshToken: '1000.REF',
+    amount: 499.5,
+    description: 'Silk Kurta (#ACH-001)',
+    env: 'sandbox'
+  });
+
+  assert.equal(session.paymentsSessionId, 'ps_sandbox_001');
+  assert.equal(calls.length, 2);
+});
+
+test('ZohoPayService: verifies checkout and webhook HMAC-SHA256 signatures', () => {
+  const zoho = createZohoPayService();
+  const signingKey = 'widget_secret_xyz';
+  const sig = crypto.createHmac('sha256', signingKey).update('pay_123|ps_123', 'utf8').digest('hex');
+
+  assert.equal(zoho.verifyCheckoutSignature({
+    paymentId: 'pay_123',
+    paymentSessionId: 'ps_123',
+    signingKey,
+    signature: sig
+  }), true);
+
+  assert.equal(zoho.verifyCheckoutSignature({
+    paymentId: 'pay_999',
+    paymentSessionId: 'ps_123',
+    signingKey,
+    signature: sig
+  }), false);
+
+  const rawBody = JSON.stringify({ event_type: 'payment.succeeded', event_object: { payment: { amount: '100.00' } } });
+  const whKey = 'wh_secret_abc';
+  const whHeader = buildWebhookSig(rawBody, whKey);
+  assert.equal(zoho.verifyWebhookSignature({ rawBody, signatureHeader: whHeader, webhookSigningKey: whKey }), true);
+  assert.equal(zoho.verifyWebhookSignature({ rawBody: rawBody + ' ', signatureHeader: whHeader, webhookSigningKey: whKey }), false);
+});
+
+test('Zoho Checkout Flow: creates cached session, verifies widget + Zoho API, and settles order', async () => {
+  const { store, cleanup } = makeTempStore();
+  await store.init();
+
+  let sessionCalls = 0;
+  const mockFetch = async (url) => {
+    if (url.includes('accounts.zoho.in/oauth/v2/token')) {
+      return { ok: true, json: async () => ({ access_token: 'tok_abc', expires_in: 3600 }) };
+    }
+    if (url.includes('/paymentsessions')) {
+      sessionCalls++;
+      return {
+        ok: true,
+        json: async () => ({
+          payments_session: {
+            payments_session_id: 'ps_live_555',
+            amount: '750.00',
+            currency: 'INR',
+            expiry_time: Date.now() + 900000
+          }
+        })
+      };
+    }
+    if (url.includes('/payments/pay_card_777')) {
+      return {
+        ok: true,
+        json: async () => ({
+          payment: {
+            payment_id: 'pay_card_777',
+            amount: '750.00',
+            currency: 'INR',
+            status: 'succeeded',
+            payment_method: { type: 'net_banking' }
+          }
+        })
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const { app } = createApp({ store, fetchImpl: mockFetch });
+  const widgetSigningKey = 'zoho_sign_key_1';
+
+  const seller = {
+    id: 'seller_zoho_1',
+    email: 'zoho@test.com',
+    brandName: 'Zoho Test Store',
+    upiId: 'zoho@icici',
+    zohoPay: {
+      enabled: true,
+      env: 'sandbox',
+      accountId: '99887766',
+      apiKey: 'pub_api_key_99',
+      clientId: '1000.ABC',
+      clientSecret: encryptSecret('secret_1'),
+      refreshToken: encryptSecret('1000.refresh_1'),
+      signingKey: encryptSecret(widgetSigningKey),
+      webhookSigningKey: encryptSecret('wh_key_1')
+    }
+  };
+  await store.createSeller(seller);
+
+  const order = {
+    id: 'ord_zoho_1',
+    token: 'tok_zoho_1',
+    ref: 'ACH-501',
+    storeRef: 'ACH-501',
+    sellerId: seller.id,
+    amount: 750,
+    payableAmount: 750,
+    currency: 'INR',
+    itemDescription: 'Cotton Saree',
+    status: 'PENDING',
+    paymentStatus: 'AWAITING_PAYMENT'
+  };
+  await store.createOrder(order);
+
+  // Security check: public order & staff sanitization must not expose secrets
+  const pub = sanitizePublicOrder(order, false, seller);
+  assert.deepEqual(pub.zohoPay, {
+    enabled: true,
+    accountId: '99887766',
+    apiKey: 'pub_api_key_99',
+    isTestMode: true
+  });
+  const staffView = sanitizeSellerForRole(seller, 'SALESMAN');
+  assert.equal(staffView.zohoPay, undefined);
+
+  const server = app.listen(0);
+  const port = server.address().port;
+
+  try {
+    // 1. Start session twice -> cached
+    const r1 = await fetch(`http://127.0.0.1:${port}/api/orders/${order.token}/zoho-session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    assert.equal(r1.status, 200);
+    const s1 = await r1.json();
+    assert.equal(s1.paymentsSessionId, 'ps_live_555');
+    assert.equal(s1.isTestMode, true);
+    assert.equal(sessionCalls, 1);
+
+    const r2 = await fetch(`http://127.0.0.1:${port}/api/orders/${order.token}/zoho-session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(sessionCalls, 1, 'Should reuse unexpired session');
+
+    // 2. Reject invalid signature
+    const badVerify = await fetch(`http://127.0.0.1:${port}/api/orders/${order.token}/zoho-verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        payment_id: 'pay_card_777',
+        payment_session_id: 'ps_live_555',
+        signature: 'deadbeef'.repeat(8)
+      })
+    });
+    assert.equal(badVerify.status, 401);
+
+    // 3. Valid signature + Zoho API lookup settles order
+    const validSig = crypto
+      .createHmac('sha256', widgetSigningKey)
+      .update('pay_card_777|ps_live_555', 'utf8')
+      .digest('hex');
+
+    const okVerify = await fetch(`http://127.0.0.1:${port}/api/orders/${order.token}/zoho-verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        payment_id: 'pay_card_777',
+        payment_session_id: 'ps_live_555',
+        signature: validSig
+      })
+    });
+    assert.equal(okVerify.status, 200);
+    const verifiedData = await okVerify.json();
+    assert.equal(verifiedData.order.status, 'PAID');
+    assert.equal(verifiedData.order.paymentMethod, 'NetBanking (Zoho Payments)');
+  } finally {
+    await new Promise(r => server.close(r));
+    await store.close();
+    cleanup();
+  }
+});
+
+test('Zoho Webhook & Settings API: verifies raw-body HMAC webhook, settles idempotently, and encrypts settings', async () => {
+  const { store, cleanup } = makeTempStore();
+  await store.init();
+  const { app } = createApp({ store });
+
+  const whKey = 'wh_signing_secret_789';
+  const seller = {
+    id: 'seller_zoho_wh',
+    email: 'wh@test.com',
+    brandName: 'WH Boutique',
+    upiId: 'wh@icici',
+    passwordHash: 'h',
+    salt: 's'
+  };
+  await store.createSeller(seller);
+  const ownerToken = await store.createSession(seller.id, 'OWNER');
+
+  const order = {
+    id: 'ord_wh_1',
+    token: 'tok_wh_1',
+    ref: 'ACH-602',
+    storeRef: 'ACH-602',
+    sellerId: seller.id,
+    amount: 250,
+    payableAmount: 250,
+    currency: 'INR',
+    status: 'PENDING'
+  };
+  await store.createOrder(order);
+
+  const server = app.listen(0);
+  const port = server.address().port;
+
+  try {
+    // Save Zoho settings via API
+    const saveRes = await fetch(`http://127.0.0.1:${port}/api/seller/zoho-settings`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${ownerToken}`
+      },
+      body: JSON.stringify({
+        enabled: true,
+        env: 'sandbox',
+        accountId: '105078477',
+        apiKey: 'api_key_abc',
+        clientId: '1000.CID',
+        clientSecret: 'raw_secret_val',
+        refreshToken: 'raw_refresh_val',
+        webhookSigningKey: whKey
+      })
+    });
+    assert.equal(saveRes.status, 200);
+    const saved = await saveRes.json();
+    assert.equal(saved.settings.hasClientSecret, true);
+    assert.equal(saved.settings.hasWebhookSigningKey, true);
+    assert.equal(saved.settings.clientSecret, undefined);
+
+    const storedSeller = await store.findSellerById(seller.id);
+    assert.equal(decryptSecret(storedSeller.zohoPay.webhookSigningKey), whKey);
+
+    // Send tampered webhook
+    const whBody = JSON.stringify({
+      event_type: 'payment.succeeded',
+      account_id: '105078477',
+      event_object: {
+        payment: {
+          payment_id: 'pay_wh_999',
+          amount: '250.00',
+          currency: 'INR',
+          status: 'succeeded',
+          payment_method: { type: 'card' },
+          meta_data: [{ key: 'order_token', value: order.token }]
+        }
+      }
+    });
+
+    const badWh = await fetch(`http://127.0.0.1:${port}/api/webhook/zoho`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Zoho-Webhook-Signature': buildWebhookSig(whBody, 'wrong_key')
+      },
+      body: whBody
+    });
+    assert.equal(badWh.status, 401);
+
+    // Send valid webhook
+    const goodWh = await fetch(`http://127.0.0.1:${port}/api/webhook/zoho`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Zoho-Webhook-Signature': buildWebhookSig(whBody, whKey)
+      },
+      body: whBody
+    });
+    assert.equal(goodWh.status, 200);
+    const whJson = await goodWh.json();
+    assert.equal(whJson.status, 'SUCCESS');
+
+    const settledOrder = await store.findOrderByIdentifier(order.id);
+    assert.equal(settledOrder.status, 'PAID');
+    assert.equal(settledOrder.utr, 'pay_wh_999');
+    assert.equal(settledOrder.paymentMethod, 'Card (Zoho Payments)');
+
+    // Duplicate webhook settles idempotently
+    const dupWh = await fetch(`http://127.0.0.1:${port}/api/webhook/zoho`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Zoho-Webhook-Signature': buildWebhookSig(whBody, whKey)
+      },
+      body: whBody
+    });
+    assert.equal(dupWh.status, 200);
+    const dupJson = await dupWh.json();
+    assert.equal(dupJson.duplicate, true);
+  } finally {
+    await new Promise(r => server.close(r));
+    await store.close();
+    cleanup();
+  }
+});

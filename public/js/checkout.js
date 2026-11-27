@@ -17,6 +17,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let pollingStartedAt = 0;
   let pollInFlight = false;
   let loadInFlight = false;
+  let zohoInFlight = false;
   let hasLaunchedUpi = false;
   let reportPending = false;
   let toastTimer = null;
@@ -174,9 +175,23 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function setupPayment(order) {
+    const amount = Number(order.payableAmount ?? order.amount);
+    const zohoEnabled = Boolean(order.zohoPay?.enabled);
+    if (zohoEnabled) {
+      text('paymentTitle', 'Choose how to pay');
+      text('btnPayZoho', `Pay ${money(amount)} via UPI, Card or Bank →`);
+      show('zohoPayHero', true);
+      show('manualUtrPanel', false);
+      applyDeviceLayout();
+      return;
+    }
+
+    text('paymentTitle', 'Pay the store directly');
+    show('zohoPayHero', false);
+    show('manualUtrPanel', true);
     const vpa = String(order.upiId || ''); const ref = `REF${order.ref || orderRef(order)}`;
     ['displayVpa', 'displayVpaMobile'].forEach(id => text(id, vpa)); ['displayRefNote', 'displayRefNoteMobile'].forEach(id => text(id, ref));
-    const validVpa = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+$/.test(vpa); const amount = Number(order.payableAmount ?? order.amount);
+    const validVpa = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+$/.test(vpa);
     // Build from known fields instead of navigating to arbitrary stored URL input.
     const upi = `upi://pay?${new URLSearchParams({ pa: vpa, pn: order.brandName || 'Store', am: amount.toFixed(2), cu: 'INR', tn: ref, tr: String(order.ref || orderRef(order)) })}`;
     ['btnPayUpiIntent', 'btnPayUpiIntentDesktop'].forEach(id => {
@@ -193,6 +208,11 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function applyDeviceLayout() {
+    if (currentOrder?.zohoPay?.enabled) {
+      ['mobilePayHero', 'mobileQrToggle', 'desktopQrHero', 'desktopPayLink'].forEach(id => show(id, false));
+      show('zohoPayHero', true);
+      return;
+    }
     const phone = deviceQuery.matches || /Android|iPhone|iPod/i.test(navigator.userAgent);
     show('mobilePayHero', phone); show('mobileQrToggle', phone); show('desktopQrHero', !phone); show('desktopPayLink', !phone);
   }
@@ -226,7 +246,8 @@ document.addEventListener('DOMContentLoaded', () => {
     show('paymentMethods', !reportPending);
     if (review) setPaymentStatus('The store needs to review this order', 'A payment or stock issue needs the store’s attention. Please don’t pay again. Contact the store to confirm the next step.', true);
     else if (reportPending) setPaymentStatus('Your payment is being checked', 'Your reference has been submitted. Please don’t pay again while the store checks receipt of money.', true);
-    else if (!order.upiId || !(Number(order.payableAmount ?? order.amount) > 0)) setPaymentStatus('Payment details unavailable', 'Please contact the store before paying.');
+    else if ((!order.upiId && !order.zohoPay?.enabled) || !(Number(order.payableAmount ?? order.amount) > 0)) setPaymentStatus('Payment details unavailable', 'Please contact the store before paying.');
+    else if (order.zohoPay?.enabled) setPaymentStatus('Ready to pay securely', 'Pay via UPI, Credit/Debit Card, NetBanking, or Wallets right inside PaySap.');
     else if (hasLaunchedUpi) setPaymentStatus('Waiting for payment confirmation', 'If you completed the payment, keep this page open or check again later. Please don’t pay again while confirmation is pending.');
     else setPaymentStatus('Ready when you are', 'This page checks for the store’s payment confirmation.');
   }
@@ -303,6 +324,72 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (error) { text('utrStatus', error.name === 'AbortError' ? 'The request timed out. Check the status before submitting again.' : error.message || 'Connection lost. Check the status before submitting again.'); }
     finally { button.disabled = false; text('btnSubmitUtr', 'Submit reference'); }
   }
+  async function launchZohoCheckout() {
+    if (!currentOrder?.zohoPay?.enabled || currentOrder.status === 'PAID' || zohoInFlight) return;
+    zohoInFlight = true;
+    const btn = $('btnPayZoho');
+    if (btn) { btn.disabled = true; text('btnPayZoho', 'Opening payment…'); }
+    setPaymentStatus('Complete your payment', 'Select UPI, card, netbanking, or wallet in the payment modal inside PaySap.');
+    try {
+      const sessionRes = await request(endpoint + '/zoho-session', {
+        method: 'POST',
+        headers: headers({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({})
+      });
+      const sessionData = await sessionRes.json();
+      if (!sessionRes.ok || !sessionData.success || !sessionData.paymentsSessionId) {
+        throw new Error(sessionData.error || 'Could not start Zoho payment session.');
+      }
+      if (typeof window.ZPayments !== 'function') {
+        throw new Error('Zoho checkout script is still loading. Please try again.');
+      }
+      const instance = new window.ZPayments({
+        account_id: sessionData.accountId,
+        domain: 'IN',
+        otherOptions: {
+          api_key: sessionData.apiKey,
+          ...(sessionData.isTestMode ? { is_test_mode: true } : {})
+        }
+      });
+      const result = await instance.openCheckout({
+        amount: sessionData.amount,
+        currency_code: sessionData.currencyCode || 'INR',
+        payments_session_id: sessionData.paymentsSessionId,
+        description: sessionData.description || `Order #${orderRef()}`,
+        ...(currentOrder.address?.fullName || currentOrder.customerName ? { name: currentOrder.address?.fullName || currentOrder.customerName } : {}),
+        ...(currentOrder.address?.phone || currentOrder.customerPhone ? { phone: currentOrder.address?.phone || currentOrder.customerPhone } : {})
+      });
+      if (result?.payment_id) {
+        setPaymentStatus('Confirming your payment…', 'Verifying your payment directly with Zoho Payments.');
+        const verifyRes = await request(endpoint + '/zoho-verify', {
+          method: 'POST',
+          headers: headers({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            payment_id: result.payment_id,
+            payment_session_id: result.payment_session_id || sessionData.paymentsSessionId,
+            signature: result.signature || ''
+          })
+        });
+        const verifyData = await verifyRes.json();
+        if (verifyRes.ok && verifyData.success && verifyData.order) {
+          applyOrderState(verifyData.order);
+          return;
+        }
+        throw new Error(verifyData.error || 'Payment verification is pending.');
+      }
+    } catch (err) {
+      const msg = err?.message || 'Payment window was closed.';
+      setPaymentStatus(/cancel|closed/i.test(msg) ? 'Payment not completed' : 'Could not complete payment', /cancel|closed/i.test(msg) ? 'Click below whenever you are ready to complete your payment.' : msg);
+      checkPayment(false);
+    } finally {
+      zohoInFlight = false;
+      if (btn) {
+        btn.disabled = false;
+        text('btnPayZoho', `Pay ${money(currentOrder?.payableAmount ?? currentOrder?.amount)} via UPI, Card or Bank →`);
+      }
+    }
+  }
+
   async function saveAddress(event) {
     event.preventDefault(); const form = $('addressForm'); if (!form.reportValidity()) return;
     show('addressError', false); const button = $('btnContinueToPayment'); button.disabled = true; button.textContent = 'Saving delivery details…';
@@ -314,6 +401,7 @@ document.addEventListener('DOMContentLoaded', () => {
       currentOrder = { ...currentOrder, ...(result.order || {}), address, customerName: address.fullName, customerPhone: address.phone, addressMasked: false };
       if (['PAID', 'CANCELLED', 'EXPIRED', 'OUT_OF_STOCK'].includes(currentOrder.status) || currentOrder.isOutOfStock) { applyOrderState(currentOrder); return; }
       populateOrder(currentOrder); refreshPendingState(currentOrder); setScreen('beatPaymentCard', true); startPolling();
+      if (currentOrder.zohoPay?.enabled) launchZohoCheckout();
     } catch (error) { text('addressError', error.name === 'AbortError' ? 'The request timed out. Your details are still here; please try again.' : error.message || 'We couldn’t save your details. Check your connection and try again.'); show('addressError'); }
     finally { button.disabled = false; button.textContent = 'Continue to payment →'; }
   }
@@ -379,6 +467,7 @@ document.addEventListener('DOMContentLoaded', () => {
     event.target.value = event.target.value.replace(/\D/g, '').slice(0, 6); clearTimeout(pincodeTimer); pincodeController?.abort(); const code = event.target.value;
     if (code.length === 6) pincodeTimer = setTimeout(() => lookupPincode(code), 300); else text('pincodeStatus', 'Enter all 6 digits, or fill in city and state yourself.');
   });
+  $('btnPayZoho')?.addEventListener('click', launchZohoCheckout);
   $('btnCheckPayment').addEventListener('click', () => checkPayment(true)); $('btnRetryOrder').addEventListener('click', loadOrder);
   $('storeLogoImg').addEventListener('error', () => { show('storeLogoImg', false); show('storeLogoFallback'); }); $('billProductImg').addEventListener('error', () => show('billProductImg', false));
   deviceQuery.addEventListener('change', applyDeviceLayout);

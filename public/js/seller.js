@@ -2664,6 +2664,8 @@ async function loadStoreSettings(showToastOnSuccess = false) {
       history.replaceState(null, '', window.location.pathname + '?tab=settings');
     }
 
+    await loadZohoSettings();
+
     if (showToastOnSuccess) {
       showToast('⚙️ Store settings loaded');
     }
@@ -3304,6 +3306,104 @@ window.copyStoreWebhookUrl = function() {
   }).catch(() => {
     prompt('Copy Webhook URL:', url);
   });
+};
+
+window.copyZohoWebhookUrl = function() {
+  const url = `${window.location.origin}/api/webhook/zoho`;
+  navigator.clipboard.writeText(url).then(() => {
+    showToast('📋 Zoho Webhook URL copied! Add this in Zoho Payments Developer Space.');
+  }).catch(() => {
+    prompt('Copy Zoho Webhook URL:', url);
+  });
+};
+
+async function loadZohoSettings() {
+  if (currentRole !== 'OWNER') return;
+  try {
+    const res = await fetch('/api/seller/zoho-settings', { headers: getAuthHeaders() });
+    if (!res.ok) return;
+    const data = await res.json();
+    const s = data.settings || {};
+
+    const toggle = document.getElementById('zohoEnableToggle');
+    const label = document.getElementById('zohoEnableLabel');
+    const env = document.getElementById('zohoEnvSelect');
+    const accountId = document.getElementById('zohoAccountIdInput');
+    const apiKey = document.getElementById('zohoApiKeyInput');
+    const clientId = document.getElementById('zohoClientIdInput');
+    const clientSecret = document.getElementById('zohoClientSecretInput');
+    const refreshToken = document.getElementById('zohoRefreshTokenInput');
+    const signingKey = document.getElementById('zohoSigningKeyInput');
+    const webhookKey = document.getElementById('zohoWebhookKeyInput');
+    const webhookText = document.getElementById('zohoWebhookUrlText');
+
+    if (toggle) {
+      toggle.checked = Boolean(s.enabled);
+      toggle.onchange = () => {
+        if (label) label.textContent = toggle.checked ? 'Enabled' : 'Disabled';
+      };
+    }
+    if (label) label.textContent = s.enabled ? 'Enabled' : 'Disabled';
+    if (env) env.value = s.env || 'sandbox';
+    if (accountId) accountId.value = s.accountId || '';
+    if (apiKey) apiKey.value = s.apiKey || '';
+    if (clientId) clientId.value = s.clientId || '';
+    if (webhookText) webhookText.textContent = `${window.location.origin}/api/webhook/zoho`;
+
+    const secretPlaceholders = [
+      [clientSecret, s.hasClientSecret, 'zohoClientSecretHint'],
+      [refreshToken, s.hasRefreshToken, 'zohoRefreshTokenHint'],
+      [signingKey, s.hasSigningKey, 'zohoSigningKeyHint'],
+      [webhookKey, s.hasWebhookSigningKey, 'zohoWebhookKeyHint']
+    ];
+    for (const [input, hasVal, hintId] of secretPlaceholders) {
+      if (input && hasVal) {
+        input.placeholder = '•••••••••••••••• (Saved)';
+        const hint = document.getElementById(hintId);
+        if (hint) hint.textContent = 'Configured securely on server. Leave blank unless updating.';
+      }
+    }
+  } catch (err) {
+    console.warn('Failed to load Zoho settings:', err.message);
+  }
+}
+
+window.handleSaveZohoSettings = async function() {
+  const payload = {
+    enabled: Boolean(document.getElementById('zohoEnableToggle')?.checked),
+    env: document.getElementById('zohoEnvSelect')?.value || 'sandbox',
+    accountId: document.getElementById('zohoAccountIdInput')?.value?.trim() || '',
+    apiKey: document.getElementById('zohoApiKeyInput')?.value?.trim() || '',
+    clientId: document.getElementById('zohoClientIdInput')?.value?.trim() || ''
+  };
+  const secretFields = [
+    ['clientSecret', 'zohoClientSecretInput'],
+    ['refreshToken', 'zohoRefreshTokenInput'],
+    ['signingKey', 'zohoSigningKeyInput'],
+    ['webhookSigningKey', 'zohoWebhookKeyInput']
+  ];
+  for (const [key, id] of secretFields) {
+    const val = document.getElementById(id)?.value?.trim();
+    if (val) payload[key] = val;
+  }
+
+  try {
+    const res = await fetch('/api/seller/zoho-settings', {
+      method: 'POST',
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      showToast('✅ Zoho Payments settings saved.');
+      await loadZohoSettings();
+    } else {
+      showToast('⚠️ ' + (data.error || 'Failed to save Zoho settings.'));
+    }
+  } catch (err) {
+    console.error(err);
+    showToast('⚠️ Network error while saving Zoho settings.');
+  }
 };
 
 window.testEmailConnection = async function() {

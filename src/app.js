@@ -10,7 +10,9 @@ const { createStoreRoutes } = require('./routes/storeRoutes');
 const { createProductRoutes } = require('./routes/productRoutes');
 const { createOrderRoutes } = require('./routes/orderRoutes');
 const { createBankRoutes } = require('./routes/bankRoutes');
+const { createZohoPayRoutes } = require('./routes/zohoPayRoutes');
 const { createUtilityRoutes } = require('./routes/utilityRoutes');
+const { createZohoPayService } = require('./services/zohoPayService');
 
 function createApp(options = {}) {
   const store = options.store || createStore();
@@ -18,7 +20,12 @@ function createApp(options = {}) {
   const app = express();
 
   applySecurityMiddleware(app);
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({
+    limit: '10mb',
+    verify: (req, res, buf) => {
+      req.rawBody = buf;
+    }
+  }));
   app.use(express.urlencoded({ extended: true, limit: '10mb' }));
   app.use(csrfOriginGuard);
 
@@ -50,6 +57,7 @@ function createApp(options = {}) {
   }
 
   const mailboxService = createMailboxService({ store, getGoogleCredentials });
+  const zohoPayService = options.zohoPayService || createZohoPayService({ fetchImpl: options.fetchImpl || globalThis.fetch });
 
   app.use(createAuthRoutes({ store, auth }));
   app.use(createStoreRoutes({ store, auth, getGoogleCredentials }));
@@ -60,6 +68,7 @@ function createApp(options = {}) {
     triggerBankingPoller: () => mailboxService.triggerBankingPoller()
   }));
   app.use(createBankRoutes({ store, auth, mailboxService, getGoogleCredentials }));
+  app.use(createZohoPayRoutes({ store, auth, zohoPayService }));
   app.use(createUtilityRoutes({ store, auth, publicDir }));
 
   app.use((error, req, res, next) => {
@@ -75,7 +84,7 @@ function createApp(options = {}) {
     });
   });
 
-  return { app, store, mailboxService, readyPromise, validateProductionEnvironment };
+  return { app, store, mailboxService, zohoPayService, readyPromise, validateProductionEnvironment };
 }
 
 module.exports = { createApp };

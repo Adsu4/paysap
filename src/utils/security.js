@@ -169,8 +169,20 @@ function sanitizeSellerForRole(seller, role = 'OWNER') {
       delete safe.bankingAutomation.googleOAuth.accessToken;
     }
   }
+  if (safe.zohoPay) {
+    safe.zohoPay = { ...safe.zohoPay };
+    safe.zohoPay.hasClientSecret = Boolean(safe.zohoPay.clientSecret);
+    safe.zohoPay.hasRefreshToken = Boolean(safe.zohoPay.refreshToken);
+    safe.zohoPay.hasSigningKey = Boolean(safe.zohoPay.signingKey);
+    safe.zohoPay.hasWebhookSigningKey = Boolean(safe.zohoPay.webhookSigningKey);
+    delete safe.zohoPay.clientSecret;
+    delete safe.zohoPay.refreshToken;
+    delete safe.zohoPay.signingKey;
+    delete safe.zohoPay.webhookSigningKey;
+  }
   if (role === 'SALESMAN') {
     delete safe.bankingAutomation;
+    delete safe.zohoPay;
     delete safe.salesmen;
     delete safe.googleOAuth;
   }
@@ -282,6 +294,12 @@ function sanitizePublicOrder(order, includeCustomerDetails = false, seller = nul
     paidAt: order.paidAt || null,
     upiId: order.upiId || '',
     upiIntentUrl: order.upiIntentUrl || '',
+    zohoPay: seller?.zohoPay?.enabled ? {
+      enabled: true,
+      accountId: seller.zohoPay.accountId || '',
+      apiKey: seller.zohoPay.apiKey || '',
+      isTestMode: seller.zohoPay.env === 'sandbox'
+    } : null,
     address: includeCustomerDetails ? (order.address || null) : maskAddress(order.address),
     addressMasked: Boolean(order.address && !includeCustomerDetails),
     customerName: includeCustomerDetails ? (order.customerName || '') : maskName(order.customerName || ''),
