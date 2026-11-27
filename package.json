@@ -8,7 +8,7 @@
     "dev": "node server.js",
     "build": "npm run build:css",
     "build:css": "tailwindcss -c tailwind.config.cjs -i styles/tailwind.css -o public/css/tailwind.css --minify",
-    "test": "node --test tests/regression.test.js tests/themes.test.js tests/mailbox.test.js tests/features_and_security.test.js tests/paytm.test.js",
+    "test": "node --test tests/regression.test.js tests/themes.test.js tests/mailbox.test.js tests/features_and_security.test.js",
     "migrate": "node scripts/migrate_json_to_postgres.js",
     "demo": "node scripts/preview-demo.js"
   },
@@ -24,7 +24,6 @@
     "helmet": "^8.3.0",
     "imapflow": "^2.10.0",
     "mailparser": "^3.14.1",
-    "paytmchecksum": "^1.5.1",
     "pg": "^8.23.1"
   },
   "devDependencies": {

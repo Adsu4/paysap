@@ -10,9 +10,7 @@ const { createStoreRoutes } = require('./routes/storeRoutes');
 const { createProductRoutes } = require('./routes/productRoutes');
 const { createOrderRoutes } = require('./routes/orderRoutes');
 const { createBankRoutes } = require('./routes/bankRoutes');
-const { createPaytmRoutes } = require('./routes/paytmRoutes');
 const { createUtilityRoutes } = require('./routes/utilityRoutes');
-const { createPaytmService } = require('./services/paytmService');
 
 function createApp(options = {}) {
   const store = options.store || createStore();
@@ -52,7 +50,6 @@ function createApp(options = {}) {
   }
 
   const mailboxService = createMailboxService({ store, getGoogleCredentials });
-  const paytmService = options.paytmService || createPaytmService({ store, fetchImpl: options.fetchImpl || globalThis.fetch });
 
   app.use(createAuthRoutes({ store, auth }));
   app.use(createStoreRoutes({ store, auth, getGoogleCredentials }));
@@ -60,11 +57,9 @@ function createApp(options = {}) {
   app.use(createOrderRoutes({
     store,
     auth,
-    triggerBankingPoller: () => mailboxService.triggerBankingPoller(),
-    paytmService
+    triggerBankingPoller: () => mailboxService.triggerBankingPoller()
   }));
   app.use(createBankRoutes({ store, auth, mailboxService, getGoogleCredentials }));
-  app.use(createPaytmRoutes({ store, auth, paytmService }));
   app.use(createUtilityRoutes({ store, auth, publicDir }));
 
   app.use((error, req, res, next) => {
@@ -80,7 +75,7 @@ function createApp(options = {}) {
     });
   });
 
-  return { app, store, mailboxService, paytmService, readyPromise, validateProductionEnvironment };
+  return { app, store, mailboxService, readyPromise, validateProductionEnvironment };
 }
 
 module.exports = { createApp };
