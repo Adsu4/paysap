@@ -259,9 +259,20 @@ function createZohoPayRoutes({ store, auth, zohoPayService }) {
         description: order.itemDescription || `Order #${order.storeRef || order.ref || ''}`
       });
     } catch (err) {
-      next(err);
+      handleZohoRouteError(err, res, next, 'Zoho checkout could not be initialized.');
     }
   });
+
+  /** Forward safe, actionable upstream Zoho API errors to checkout callers instead of generic 500s. */
+  function handleZohoRouteError(err, res, next, fallback) {
+    if (!err?.isUpstreamZohoError) return next(err);
+    console.error('[Zoho API Error]', err.zohoCode || err.upstreamStatus, err.message);
+    const msg = err.zohoCode === 'invalid_account_id'
+      ? 'Zoho checkout is misconfigured: Invalid Zoho Account ID in merchant settings (use the 11-digit ID from Zoho URL /app/<ID>).'
+      : (err.message || fallback);
+    const status = err.upstreamStatus >= 400 && err.upstreamStatus < 500 ? 400 : 502;
+    return res.status(status).json({ error: msg });
+  }
 
   /** Settle an order idempotently using an authoritative Zoho payment record. */
   async function settleOrderWithZohoPayment(orderId, sellerId, { payment, paymentId, via, reason }) {
@@ -367,7 +378,7 @@ function createZohoPayRoutes({ store, auth, zohoPayService }) {
         order: sanitizePublicOrder(settled.order, isCustomerOwner, seller)
       });
     } catch (err) {
-      next(err);
+      handleZohoRouteError(err, res, next, 'Payment verification could not be completed.');
     }
   });
 

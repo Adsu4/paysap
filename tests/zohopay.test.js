@@ -633,3 +633,68 @@ test('Zoho Checkout SDK & Session-aware Webhook: ping, unmatched events, payment
     cleanup();
   }
 });
+
+test('Zoho Checkout Session: surfaces invalid_account_id as actionable 400 instead of opaque 500', async () => {
+  const { store, cleanup } = makeTempStore();
+  await store.init();
+
+  const mockFetch = async (url) => {
+    if (url.includes('accounts.zoho.in/oauth/v2/token')) {
+      return { ok: true, json: async () => ({ access_token: 'tok_x', expires_in: 3600 }) };
+    }
+    if (url.includes('/paymentsessions')) {
+      return {
+        ok: false,
+        status: 400,
+        json: async () => ({ code: 'invalid_account_id', message: 'The Account ID provided is invalid.' })
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const { app } = createApp({ store, fetchImpl: mockFetch });
+  const seller = {
+    id: 'seller_bad_acct',
+    email: 'badacct@test.com',
+    brandName: 'Bad Account Store',
+    upiId: 'bad@icici',
+    zohoPay: {
+      enabled: true,
+      env: 'sandbox',
+      accountId: '7983682',
+      apiKey: '1003.key',
+      clientId: '1000.CID',
+      clientSecret: encryptSecret('CSEC'),
+      refreshToken: encryptSecret('1000.REF')
+    }
+  };
+  await store.createSeller(seller);
+  await store.createOrder({
+    id: 'ord_bad_acct',
+    token: 'tok_bad_acct',
+    ref: 'BAD-001',
+    storeRef: 'BAD-001',
+    sellerId: seller.id,
+    amount: 4,
+    payableAmount: 4,
+    currency: 'INR',
+    status: 'PENDING'
+  });
+
+  const server = app.listen(0);
+  const port = server.address().port;
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/orders/tok_bad_acct/zoho-session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    assert.equal(res.status, 400);
+    const body = await res.json();
+    assert.match(body.error, /Invalid Zoho Account ID/i);
+  } finally {
+    await new Promise(r => server.close(r));
+    await store.close();
+    cleanup();
+  }
+});

@@ -39,7 +39,11 @@ function createZohoPayService({ fetchImpl = globalThis.fetch } = {}) {
       });
       const data = await response.json();
       if (!response.ok || !data.access_token) {
-        throw new Error(data.error_description || data.error || `Zoho OAuth failed (${response.status})`);
+        const err = new Error(data.error_description || data.error || `Zoho OAuth failed (${response.status})`);
+        err.isUpstreamZohoError = true;
+        err.upstreamStatus = response.status;
+        err.zohoCode = data.error || null;
+        throw err;
       }
 
       const expiresInMs = (Number(data.expires_in) || 3600) * 1000;
@@ -72,7 +76,11 @@ function createZohoPayService({ fetchImpl = globalThis.fetch } = {}) {
       });
       const data = await response.json();
       if (!response.ok) {
-        throw new Error(data?.message || `${errorPrefix} (${response.status})`);
+        const err = new Error(data?.message || `${errorPrefix} (${response.status})`);
+        err.isUpstreamZohoError = true;
+        err.upstreamStatus = response.status;
+        err.zohoCode = data?.code || null;
+        throw err;
       }
       return data;
     } finally {

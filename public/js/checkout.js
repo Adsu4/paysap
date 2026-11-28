@@ -18,6 +18,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let pollInFlight = false;
   let loadInFlight = false;
   let zohoInFlight = false;
+  let zohoStatusNote = null;
   let hasLaunchedUpi = false;
   let reportPending = false;
   let toastTimer = null;
@@ -247,7 +248,10 @@ document.addEventListener('DOMContentLoaded', () => {
     if (review) setPaymentStatus('The store needs to review this order', 'A payment or stock issue needs the store’s attention. Please don’t pay again. Contact the store to confirm the next step.', true);
     else if (reportPending) setPaymentStatus('Your payment is being checked', 'Your reference has been submitted. Please don’t pay again while the store checks receipt of money.', true);
     else if ((!order.upiId && !order.zohoPay?.enabled) || !(Number(order.payableAmount ?? order.amount) > 0)) setPaymentStatus('Payment details unavailable', 'Please contact the store before paying.');
-    else if (order.zohoPay?.enabled) setPaymentStatus('Ready to pay securely', 'Pay via UPI, Credit/Debit Card, NetBanking, or Wallets right inside PaySap.');
+    else if (order.zohoPay?.enabled) {
+      if (zohoStatusNote) setPaymentStatus(zohoStatusNote.title, zohoStatusNote.message, zohoStatusNote.review);
+      else setPaymentStatus('Ready to pay securely', 'Pay via UPI, Credit/Debit Card, NetBanking, or Wallets right inside PaySap.');
+    }
     else if (hasLaunchedUpi) setPaymentStatus('Waiting for payment confirmation', 'If you completed the payment, keep this page open or check again later. Please don’t pay again while confirmation is pending.');
     else setPaymentStatus('Ready when you are', 'This page checks for the store’s payment confirmation.');
   }
@@ -327,6 +331,8 @@ document.addEventListener('DOMContentLoaded', () => {
   async function launchZohoCheckout() {
     if (!currentOrder?.zohoPay?.enabled || currentOrder.status === 'PAID' || zohoInFlight) return;
     zohoInFlight = true;
+    zohoStatusNote = null;
+    let widgetOpened = false;
     const btn = $('btnPayZoho');
     if (btn) { btn.disabled = true; text('btnPayZoho', 'Opening payment…'); }
     setPaymentStatus('Complete your payment', 'Select UPI, card, netbanking, or wallet in the payment modal inside PaySap.');
@@ -366,6 +372,7 @@ document.addEventListener('DOMContentLoaded', () => {
             ...(sessionData.isTestMode ? { is_test_mode: true } : {})
           }
         });
+        widgetOpened = true;
         result = await instance.requestPaymentMethod({
           amount: sessionData.amount,
           currency_code: sessionData.currencyCode || 'INR',
@@ -391,6 +398,7 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         const verifyData = await verifyRes.json();
         if (verifyRes.ok && verifyData.success && verifyData.order) {
+          zohoStatusNote = null;
           applyOrderState(verifyData.order);
           return;
         }
@@ -399,11 +407,14 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (err) {
       const msg = err?.message || 'Payment window was closed.';
       const dismissed = err?.code === 'widget_closed' || /cancel|closed/i.test(msg);
-      setPaymentStatus(
-        dismissed ? 'Payment not completed' : 'Could not complete payment',
-        dismissed ? 'Click below whenever you are ready to complete your payment.' : msg
-      );
-      checkPayment(false);
+      zohoStatusNote = {
+        title: dismissed ? 'Payment not completed' : 'Could not complete payment',
+        message: dismissed ? 'Click below whenever you are ready to complete your payment.' : msg,
+        review: !dismissed
+      };
+      setPaymentStatus(zohoStatusNote.title, zohoStatusNote.message, zohoStatusNote.review);
+      if (!dismissed) announce(zohoStatusNote.message);
+      if (widgetOpened) checkPayment(false);
     } finally {
       zohoInFlight = false;
       if (btn) {
