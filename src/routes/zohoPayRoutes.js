@@ -150,8 +150,12 @@ function createZohoPayRoutes({ store, auth, zohoPayService }) {
       }
 
       const existing = req.seller.zohoPay || {};
+      const prepareOAuth = req.body?.prepareOAuth === true;
+      const nextRefreshToken = refreshToken && String(refreshToken).trim()
+        ? encryptSecret(String(refreshToken).trim())
+        : (existing.refreshToken || null);
       const nextCfg = {
-        enabled: Boolean(enabled),
+        enabled: prepareOAuth && !nextRefreshToken ? false : Boolean(enabled),
         env,
         accountId: accountId !== undefined ? String(accountId).trim() : (existing.accountId || ''),
         apiKey: apiKey !== undefined ? String(apiKey).trim() : (existing.apiKey || ''),
@@ -159,9 +163,7 @@ function createZohoPayRoutes({ store, auth, zohoPayService }) {
         clientSecret: clientSecret && String(clientSecret).trim()
           ? encryptSecret(String(clientSecret).trim())
           : (existing.clientSecret || null),
-        refreshToken: refreshToken && String(refreshToken).trim()
-          ? encryptSecret(String(refreshToken).trim())
-          : (existing.refreshToken || null),
+        refreshToken: nextRefreshToken,
         signingKey: signingKey && String(signingKey).trim()
           ? encryptSecret(String(signingKey).trim())
           : (existing.signingKey || null),

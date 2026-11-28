@@ -411,7 +411,8 @@ test('Zoho OAuth Connect & Callback: exchanges auth code and persists encrypted 
         Authorization: `Bearer ${ownerToken}`
       },
       body: JSON.stringify({
-        enabled: false,
+        enabled: true,
+        prepareOAuth: true,
         env: 'sandbox',
         accountId: '60098163935',
         apiKey: 'widget_api_key',

@@ -3361,7 +3361,7 @@ window.connectZohoOAuth = async function() {
   const orig = btn ? btn.textContent : 'Connect Zoho';
   if (btn) { btn.disabled = true; btn.textContent = 'Connecting...'; }
   try {
-    const draft = readZohoFormPayload();
+    const draft = { ...readZohoFormPayload(), prepareOAuth: true };
     if (draft.accountId || draft.clientId || draft.clientSecret || draft.apiKey) {
       const saveRes = await fetch('/api/seller/zoho-settings', {
         method: 'POST',
