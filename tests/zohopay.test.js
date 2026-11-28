@@ -367,3 +367,82 @@ test('Zoho Webhook & Settings API: verifies raw-body HMAC webhook, settles idemp
     cleanup();
   }
 });
+
+test('Zoho OAuth Connect & Callback: exchanges auth code and persists encrypted refresh token', async () => {
+  const { store, cleanup } = makeTempStore();
+  await store.init();
+
+  const mockFetch = async (url, options) => {
+    if (url.includes('accounts.zoho.in/oauth/v2/token')) {
+      const params = new URLSearchParams(options.body);
+      assert.equal(params.get('grant_type'), 'authorization_code');
+      assert.equal(params.get('code'), 'zoho_code_123');
+      return {
+        ok: true,
+        json: async () => ({
+          access_token: 'zoho_acc_1',
+          refresh_token: '1000.permanent_refresh_token'
+        })
+      };
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  const { app } = createApp({ store, fetchImpl: mockFetch });
+  const seller = {
+    id: 'seller_zoho_oauth',
+    email: 'oauth@test.com',
+    brandName: 'OAuth Store',
+    upiId: 'oauth@icici',
+    passwordHash: 'h',
+    salt: 's'
+  };
+  await store.createSeller(seller);
+  const ownerToken = await store.createSession(seller.id, 'OWNER');
+
+  const server = app.listen(0);
+  const port = server.address().port;
+
+  try {
+    await fetch(`http://127.0.0.1:${port}/api/seller/zoho-settings`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${ownerToken}`
+      },
+      body: JSON.stringify({
+        enabled: false,
+        env: 'sandbox',
+        accountId: '60098163935',
+        apiKey: 'widget_api_key',
+        clientId: '1000.ZCLIENT',
+        clientSecret: 'zsecret_123'
+      })
+    });
+
+    const connectRes = await fetch(`http://127.0.0.1:${port}/api/auth/zoho/connect`, {
+      headers: { Authorization: `Bearer ${ownerToken}` }
+    });
+    assert.equal(connectRes.status, 200);
+    const connectJson = await connectRes.json();
+    assert.match(connectJson.authUrl, /^https:\/\/accounts\.zoho\.in\/oauth\/v2\/org\/auth\?/);
+    assert.match(connectJson.authUrl, /soid=zohopaysandbox\.60098163935/);
+    assert.match(connectJson.authUrl, /ZohoPaySandbox\.payments\.CREATE/);
+
+    const stateParam = new URL(connectJson.authUrl).searchParams.get('state');
+    const cbRes = await fetch(
+      `http://127.0.0.1:${port}/api/auth/zoho/callback?code=zoho_code_123&state=${encodeURIComponent(stateParam)}`,
+      { redirect: 'manual' }
+    );
+    assert.equal(cbRes.status, 302);
+    assert.match(cbRes.headers.get('location') || '', /zoho_connected=success/);
+
+    const updatedSeller = await store.findSellerById(seller.id);
+    assert.equal(updatedSeller.zohoPay.enabled, true);
+    assert.equal(decryptSecret(updatedSeller.zohoPay.refreshToken), '1000.permanent_refresh_token');
+  } finally {
+    await new Promise(r => server.close(r));
+    await store.close();
+    cleanup();
+  }
+});

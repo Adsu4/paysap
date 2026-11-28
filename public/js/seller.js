@@ -2666,6 +2666,15 @@ async function loadStoreSettings(showToastOnSuccess = false) {
 
     await loadZohoSettings();
 
+    if (window.location.search.includes('zoho_connected=success')) {
+      showToast('✅ Zoho Payments connected and Refresh Token saved!');
+      history.replaceState(null, '', window.location.pathname + '?tab=settings');
+    } else if (window.location.search.includes('zoho_error=')) {
+      const zErr = new URLSearchParams(window.location.search).get('zoho_error');
+      showToast('⚠️ Zoho OAuth error: ' + (zErr || 'Unknown error'));
+      history.replaceState(null, '', window.location.pathname + '?tab=settings');
+    }
+
     if (showToastOnSuccess) {
       showToast('⚙️ Store settings loaded');
     }
@@ -3317,6 +3326,65 @@ window.copyZohoWebhookUrl = function() {
   });
 };
 
+window.copyZohoRedirectUri = function() {
+  const url = `${window.location.origin}/api/auth/zoho/callback`;
+  navigator.clipboard.writeText(url).then(() => {
+    showToast('📋 Zoho Redirect URI copied! Add this in Zoho API Console.');
+  }).catch(() => {
+    prompt('Copy Zoho Redirect URI:', url);
+  });
+};
+
+function readZohoFormPayload() {
+  const payload = {
+    enabled: Boolean(document.getElementById('zohoEnableToggle')?.checked),
+    env: document.getElementById('zohoEnvSelect')?.value || 'sandbox',
+    accountId: document.getElementById('zohoAccountIdInput')?.value?.trim() || '',
+    apiKey: document.getElementById('zohoApiKeyInput')?.value?.trim() || '',
+    clientId: document.getElementById('zohoClientIdInput')?.value?.trim() || ''
+  };
+  const secretFields = [
+    ['clientSecret', 'zohoClientSecretInput'],
+    ['refreshToken', 'zohoRefreshTokenInput'],
+    ['signingKey', 'zohoSigningKeyInput'],
+    ['webhookSigningKey', 'zohoWebhookKeyInput']
+  ];
+  for (const [key, id] of secretFields) {
+    const val = document.getElementById(id)?.value?.trim();
+    if (val) payload[key] = val;
+  }
+  return payload;
+}
+
+window.connectZohoOAuth = async function() {
+  const btn = document.getElementById('btnConnectZoho');
+  const orig = btn ? btn.textContent : 'Connect Zoho';
+  if (btn) { btn.disabled = true; btn.textContent = 'Connecting...'; }
+  try {
+    const draft = readZohoFormPayload();
+    if (draft.accountId || draft.clientId || draft.clientSecret || draft.apiKey) {
+      const saveRes = await fetch('/api/seller/zoho-settings', {
+        method: 'POST',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(draft)
+      });
+      if (!saveRes.ok) {
+        const errData = await saveRes.json().catch(() => ({}));
+        throw new Error(errData.error || 'Could not save Zoho settings before connecting.');
+      }
+    }
+    const res = await fetch('/api/auth/zoho/connect', { headers: getAuthHeaders() });
+    const data = await res.json();
+    if (!res.ok || !data.authUrl) {
+      throw new Error(data.error || 'Could not start Zoho OAuth.');
+    }
+    window.location.href = data.authUrl;
+  } catch (err) {
+    showToast('⚠️ ' + (err.message || 'Zoho OAuth connection failed.'));
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
+};
+
 async function loadZohoSettings() {
   if (currentRole !== 'OWNER') return;
   try {
@@ -3336,6 +3404,7 @@ async function loadZohoSettings() {
     const signingKey = document.getElementById('zohoSigningKeyInput');
     const webhookKey = document.getElementById('zohoWebhookKeyInput');
     const webhookText = document.getElementById('zohoWebhookUrlText');
+    const redirectText = document.getElementById('zohoRedirectUriText');
 
     if (toggle) {
       toggle.checked = Boolean(s.enabled);
@@ -3349,6 +3418,7 @@ async function loadZohoSettings() {
     if (apiKey) apiKey.value = s.apiKey || '';
     if (clientId) clientId.value = s.clientId || '';
     if (webhookText) webhookText.textContent = `${window.location.origin}/api/webhook/zoho`;
+    if (redirectText) redirectText.textContent = s.redirectUri || `${window.location.origin}/api/auth/zoho/callback`;
 
     const secretPlaceholders = [
       [clientSecret, s.hasClientSecret, 'zohoClientSecretHint'],
@@ -3369,23 +3439,7 @@ async function loadZohoSettings() {
 }
 
 window.handleSaveZohoSettings = async function() {
-  const payload = {
-    enabled: Boolean(document.getElementById('zohoEnableToggle')?.checked),
-    env: document.getElementById('zohoEnvSelect')?.value || 'sandbox',
-    accountId: document.getElementById('zohoAccountIdInput')?.value?.trim() || '',
-    apiKey: document.getElementById('zohoApiKeyInput')?.value?.trim() || '',
-    clientId: document.getElementById('zohoClientIdInput')?.value?.trim() || ''
-  };
-  const secretFields = [
-    ['clientSecret', 'zohoClientSecretInput'],
-    ['refreshToken', 'zohoRefreshTokenInput'],
-    ['signingKey', 'zohoSigningKeyInput'],
-    ['webhookSigningKey', 'zohoWebhookKeyInput']
-  ];
-  for (const [key, id] of secretFields) {
-    const val = document.getElementById(id)?.value?.trim();
-    if (val) payload[key] = val;
-  }
+  const payload = readZohoFormPayload();
 
   try {
     const res = await fetch('/api/seller/zoho-settings', {

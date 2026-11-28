@@ -195,9 +195,62 @@ function createZohoPayService({ fetchImpl = globalThis.fetch } = {}) {
     return 'Zoho Payments';
   }
 
+  function buildAuthorizationUrl({ clientId, accountId, env = 'sandbox', redirectUri, state }) {
+    const isSandbox = env === 'sandbox';
+    const prefix = isSandbox ? 'ZohoPaySandbox' : 'ZohoPay';
+    const soidPrefix = isSandbox ? 'zohopaysandbox' : 'zohopay';
+    const scopes = `${prefix}.payments.CREATE,${prefix}.payments.READ,${prefix}.payments.UPDATE`;
+    const params = new URLSearchParams({
+      scope: scopes,
+      client_id: String(clientId).trim(),
+      soid: `${soidPrefix}.${String(accountId).trim()}`,
+      state: String(state),
+      response_type: 'code',
+      redirect_uri: String(redirectUri),
+      access_type: 'offline',
+      prompt: 'consent'
+    });
+    return `https://accounts.zoho.in/oauth/v2/org/auth?${params.toString()}`;
+  }
+
+  async function exchangeAuthorizationCode({ code, clientId, clientSecret, redirectUri }) {
+    if (!code || !clientId || !clientSecret || !redirectUri) {
+      throw new Error('Missing code or Zoho OAuth client credentials.');
+    }
+    const params = new URLSearchParams({
+      grant_type: 'authorization_code',
+      code: String(code).trim(),
+      client_id: String(clientId).trim(),
+      client_secret: String(clientSecret).trim(),
+      redirect_uri: String(redirectUri).trim()
+    });
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12000);
+    try {
+      const response = await fetchImpl('https://accounts.zoho.in/oauth/v2/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: params.toString(),
+        signal: controller.signal
+      });
+      const data = await response.json();
+      if (!response.ok || (!data.refresh_token && !data.access_token)) {
+        throw new Error(data.error_description || data.error || `Zoho token exchange failed (${response.status})`);
+      }
+      return {
+        refreshToken: data.refresh_token || null,
+        accessToken: data.access_token || null
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
   return {
     getApiBaseUrl,
     getAccessToken,
+    buildAuthorizationUrl,
+    exchangeAuthorizationCode,
     createPaymentSession,
     getPayment,
     verifyCheckoutSignature,

@@ -1,4 +1,5 @@
 const express = require('express');
+const crypto = require('crypto');
 const { decryptSecret, encryptSecret } = require('../config/env');
 const { amountInPaise, sanitizePublicOrder, hasCustomerSession } = require('../utils/security');
 const { expireOrder, findCheckoutOrder, settleOrder } = require('../services/orderService');
@@ -20,6 +21,13 @@ function createZohoPayRoutes({ store, auth, zohoPayService }) {
     };
   }
 
+  function getZohoRedirectUri(req) {
+    const origin = process.env.APP_URL
+      ? process.env.APP_URL.replace(/\/+$/, '')
+      : `${req.protocol}://${req.get('host')}`;
+    return `${origin}/api/auth/zoho/callback`;
+  }
+
   function formatPublicSettings(cfg, req) {
     const safe = cfg || {};
     return {
@@ -32,9 +40,85 @@ function createZohoPayRoutes({ store, auth, zohoPayService }) {
       hasRefreshToken: Boolean(safe.refreshToken),
       hasSigningKey: Boolean(safe.signingKey),
       hasWebhookSigningKey: Boolean(safe.webhookSigningKey),
+      redirectUri: req ? getZohoRedirectUri(req) : '/api/auth/zoho/callback',
       webhookUrl: req ? `${req.protocol}://${req.get('host')}/api/webhook/zoho` : '/api/webhook/zoho'
     };
   }
+
+  router.get('/api/auth/zoho/connect', auth.requireOwner, async (req, res, next) => {
+    try {
+      const cfg = req.seller.zohoPay || {};
+      const creds = decryptZohoCredentials(cfg);
+      const redirectUri = getZohoRedirectUri(req);
+
+      if (!creds.accountId || !creds.clientId || !creds.clientSecret) {
+        return res.status(400).json({
+          error: 'Enter Account ID, OAuth Client ID, and OAuth Client Secret first before connecting Zoho.',
+          redirectUri
+        });
+      }
+
+      const nonce = crypto.randomBytes(16).toString('hex');
+      const state = `${nonce}:${req.seller.id}`;
+      await store.saveOAuthState(nonce, req.seller.id, new Date(Date.now() + 10 * 60 * 1000).toISOString());
+
+      const authUrl = zohoPayService.buildAuthorizationUrl({
+        clientId: creds.clientId,
+        accountId: creds.accountId,
+        env: creds.env,
+        redirectUri,
+        state
+      });
+
+      res.json({ success: true, authUrl, redirectUri });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/api/auth/zoho/callback', async (req, res) => {
+    const { code, state, error } = req.query;
+    if (error) return res.redirect(`/?tab=settings&zoho_error=${encodeURIComponent(error)}`);
+    if (!code || !state) return res.redirect('/?tab=settings&zoho_error=Missing+authorization+code+or+state');
+
+    const [stateNonce, sellerId] = String(state).split(':');
+    const storedState = await store.consumeOAuthState(stateNonce);
+    if (!storedState || storedState.sellerId !== sellerId) {
+      return res.redirect('/?tab=settings&zoho_error=Invalid+state+parameter.+Possible+CSRF+attempt.');
+    }
+    if (new Date(storedState.expiresAt) < new Date()) {
+      return res.redirect('/?tab=settings&zoho_error=Zoho+OAuth+session+expired.+Please+try+again.');
+    }
+
+    const seller = await store.findSellerById(sellerId);
+    if (!seller) return res.redirect('/?tab=settings&zoho_error=Store+session+not+found');
+
+    const creds = decryptZohoCredentials(seller.zohoPay);
+    const redirectUri = getZohoRedirectUri(req);
+
+    try {
+      const tokens = await zohoPayService.exchangeAuthorizationCode({
+        code,
+        clientId: creds.clientId,
+        clientSecret: creds.clientSecret,
+        redirectUri
+      });
+      if (!tokens.refreshToken) {
+        return res.redirect('/?tab=settings&zoho_error=Zoho+did+not+return+a+refresh+token.+Revoke+access+or+retry+with+prompt%3Dconsent.');
+      }
+
+      seller.zohoPay = {
+        ...(seller.zohoPay || {}),
+        refreshToken: encryptSecret(tokens.refreshToken),
+        enabled: Boolean(seller.zohoPay?.accountId && seller.zohoPay?.apiKey),
+        updatedAt: new Date().toISOString()
+      };
+      await store.saveSeller(seller);
+      return res.redirect('/?tab=settings&zoho_connected=success');
+    } catch (err) {
+      return res.redirect(`/?tab=settings&zoho_error=${encodeURIComponent(err.message || 'Zoho token exchange failed')}`);
+    }
+  });
 
   router.get('/api/seller/zoho-settings', auth.requireOwner, async (req, res, next) => {
     try {
