@@ -426,7 +426,7 @@ test('Zoho OAuth Connect & Callback: exchanges auth code and persists encrypted 
     });
     assert.equal(connectRes.status, 200);
     const connectJson = await connectRes.json();
-    assert.match(connectJson.authUrl, /^https:\/\/accounts\.zoho\.in\/oauth\/v2\/org\/auth\?/);
+    assert.match(connectJson.authUrl, /^https:\/\/accounts\.zoho\.in\/oauth\/v2\/auth\?/);
     assert.match(connectJson.authUrl, /soid=zohopaysandbox\.60098163935/);
     assert.match(connectJson.authUrl, /ZohoPaySandbox\.payments\.CREATE/);
 

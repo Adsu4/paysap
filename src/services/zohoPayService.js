@@ -210,7 +210,7 @@ function createZohoPayService({ fetchImpl = globalThis.fetch } = {}) {
       access_type: 'offline',
       prompt: 'consent'
     });
-    return `https://accounts.zoho.in/oauth/v2/org/auth?${params.toString()}`;
+    return `https://accounts.zoho.in/oauth/v2/auth?${params.toString()}`;
   }
 
   async function exchangeAuthorizationCode({ code, clientId, clientSecret, redirectUri }) {
