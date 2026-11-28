@@ -19,6 +19,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let loadInFlight = false;
   let zohoInFlight = false;
   let zohoStatusNote = null;
+  let hasAutoLaunchedZoho = false;
   let hasLaunchedUpi = false;
   let reportPending = false;
   let toastTimer = null;
@@ -258,7 +259,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function applyOrderState(order, initial = false) {
     currentOrder = order; populateBrand(order);
-    if (order.status === 'PAID') { showSuccessReceipt(order, !initial); return; }
+    if (order.status === 'PAID') { zohoStatusNote = null; showSuccessReceipt(order, !initial); return; }
     if (order.status === 'CANCELLED' || order.status === 'EXPIRED') {
       showError(order.status === 'CANCELLED' ? 'This order was cancelled' : 'This order link has expired', 'Please contact the store for a new link. If money has already left your account, don’t pay again; ask the store to check it.', false); return;
     }
@@ -266,7 +267,24 @@ document.addEventListener('DOMContentLoaded', () => {
     if ((order.isOutOfStock || order.status === 'OUT_OF_STOCK') && !needsReview) {
       stopPolling(); text('oosItemName', order.itemDescription || 'Your item'); text('oosOrderRef', `Order #${orderRef(order)}`); setScreen('beatOutOfStockCard', !initial); return;
     }
-    if (initial || needsReview && screen !== 'beatPaymentCard') { populateOrder(order, initial); setScreen(needsReview || hasAddress(order) ? 'beatPaymentCard' : 'beatAddressCard'); }
+    const reportOrReview = needsReview || order.paymentStatus === 'AWAITING_CONFIRMATION' || Boolean(order.customerReportedUtr);
+    const shouldAutoOpenZoho = initial && Boolean(order.zohoPay?.enabled) && hasAddress(order) && !reportOrReview && !hasAutoLaunchedZoho && Number(order.payableAmount ?? order.amount) > 0;
+    if (initial || needsReview && screen !== 'beatPaymentCard') {
+      populateOrder(order, initial);
+      if (shouldAutoOpenZoho) {
+        hasAutoLaunchedZoho = true;
+        refreshPendingState(order);
+        startPolling();
+        launchZohoCheckout().finally(() => {
+          if (currentOrder && currentOrder.status === 'PENDING' && screen !== 'beatPaymentCard') {
+            refreshPendingState(currentOrder);
+            setScreen('beatPaymentCard', true);
+          }
+        });
+        return;
+      }
+      setScreen(needsReview || hasAddress(order) ? 'beatPaymentCard' : 'beatAddressCard');
+    }
     refreshPendingState(order);
   }
 
@@ -434,8 +452,18 @@ document.addEventListener('DOMContentLoaded', () => {
       if (result.customerSessionKey) { customerSessionKey = result.customerSessionKey; try { sessionStorage.setItem(sessionName, customerSessionKey); } catch { /* Keep session in memory. */ } }
       currentOrder = { ...currentOrder, ...(result.order || {}), address, customerName: address.fullName, customerPhone: address.phone, addressMasked: false };
       if (['PAID', 'CANCELLED', 'EXPIRED', 'OUT_OF_STOCK'].includes(currentOrder.status) || currentOrder.isOutOfStock) { applyOrderState(currentOrder); return; }
-      populateOrder(currentOrder); refreshPendingState(currentOrder); setScreen('beatPaymentCard', true); startPolling();
-      if (currentOrder.zohoPay?.enabled) launchZohoCheckout();
+      populateOrder(currentOrder); refreshPendingState(currentOrder); startPolling();
+      if (currentOrder.zohoPay?.enabled) {
+        hasAutoLaunchedZoho = true;
+        button.textContent = 'Opening Zoho Checkout…';
+        await launchZohoCheckout();
+        if (currentOrder.status === 'PENDING' && screen !== 'beatPaymentCard') {
+          refreshPendingState(currentOrder);
+          setScreen('beatPaymentCard', true);
+        }
+        return;
+      }
+      setScreen('beatPaymentCard', true);
     } catch (error) { text('addressError', error.name === 'AbortError' ? 'The request timed out. Your details are still here; please try again.' : error.message || 'We couldn’t save your details. Check your connection and try again.'); show('addressError'); }
     finally { button.disabled = false; button.textContent = 'Continue to payment →'; }
   }

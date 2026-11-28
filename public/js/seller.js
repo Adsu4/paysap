@@ -3427,6 +3427,7 @@ async function loadZohoSettings() {
       [webhookKey, s.hasWebhookSigningKey, 'zohoWebhookKeyHint']
     ];
     for (const [input, hasVal, hintId] of secretPlaceholders) {
+      if (input) input.value = '';
       if (input && hasVal) {
         input.placeholder = '•••••••••••••••• (Saved)';
         const hint = document.getElementById(hintId);
