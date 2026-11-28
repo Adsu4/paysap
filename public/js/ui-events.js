@@ -41,6 +41,10 @@
       case 'openOAuthConfigModal': return window.openOAuthConfigModal?.();
       case 'connectGoogleOAuth': return window.connectGoogleOAuth?.();
       case 'disconnectGoogleOAuth': return window.disconnectGoogleOAuth?.();
+      case 'connectZohoOAuth': return window.connectZohoOAuth?.();
+      case 'handleSaveZohoSettings': return window.handleSaveZohoSettings?.();
+      case 'copyZohoWebhookUrl': return window.copyZohoWebhookUrl?.();
+      case 'copyZohoRedirectUri': return window.copyZohoRedirectUri?.();
       case 'focusCustomSenderInput': return window.focusCustomSenderInput?.();
       case 'copyStoreWebhookUrl': return window.copyStoreWebhookUrl?.();
       case 'handleSaveStoreSettings': return window.handleSaveStoreSettings?.();

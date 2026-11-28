@@ -440,6 +440,11 @@ test('Zoho OAuth Connect & Callback: exchanges auth code and persists encrypted 
     const updatedSeller = await store.findSellerById(seller.id);
     assert.equal(updatedSeller.zohoPay.enabled, true);
     assert.equal(decryptSecret(updatedSeller.zohoPay.refreshToken), '1000.permanent_refresh_token');
+
+    const uiEvents = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'ui-events.js'), 'utf8');
+    for (const action of ['connectZohoOAuth', 'handleSaveZohoSettings', 'copyZohoWebhookUrl', 'copyZohoRedirectUri']) {
+      assert.match(uiEvents, new RegExp(`case '${action}':`), `ui-events.js must wire ${action}`);
+    }
   } finally {
     await new Promise(r => server.close(r));
     await store.close();
