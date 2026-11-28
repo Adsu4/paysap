@@ -452,3 +452,184 @@ test('Zoho OAuth Connect & Callback: exchanges auth code and persists encrypted 
     cleanup();
   }
 });
+
+test('Zoho Checkout SDK & Session-aware Webhook: ping, unmatched events, payment.failed lookup, and epoch normalization', async () => {
+  const checkoutSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'checkout.js'), 'utf8');
+  assert.match(checkoutSrc, /\.requestPaymentMethod\(/, 'checkout.js must use ZPayments.requestPaymentMethod');
+  assert.equal(/\bopenCheckout\b/.test(checkoutSrc), false, 'checkout.js must not call non-existent openCheckout');
+
+  const { store, cleanup } = makeTempStore();
+  await store.init();
+
+  let sessionCheckMode = 'failed';
+  const mockFetch = async (url) => {
+    if (url.includes('accounts.zoho.in/oauth/v2/token')) {
+      return { ok: true, json: async () => ({ access_token: 'tok_retry', expires_in: 3600 }) };
+    }
+    if (url.includes('/paymentsessions/ps_retry_1')) {
+      return {
+        ok: true,
+        json: async () => ({
+          payments_session: sessionCheckMode === 'succeeded'
+            ? {
+                payments_session_id: 'ps_retry_1',
+                status: 'succeeded',
+                payment_id: 'pay_later_ok_1'
+              }
+            : {
+                payments_session_id: 'ps_retry_1',
+                status: 'in_progress',
+                payments: [{ payment_id: 'pay_fail_1', status: 'failed' }]
+              }
+        })
+      };
+    }
+    if (url.includes('/paymentsessions?account_id=')) {
+      return {
+        ok: true,
+        json: async () => ({
+          payments_session: {
+            payments_session_id: 'ps_sec_epoch',
+            amount: '300.00',
+            currency: 'INR',
+            expiry_time: 1800000000
+          }
+        })
+      };
+    }
+    if (url.includes('/payments/pay_later_ok_1')) {
+      return {
+        ok: true,
+        json: async () => ({
+          payment: {
+            payment_id: 'pay_later_ok_1',
+            amount: '300.00',
+            currency: 'INR',
+            status: 'succeeded',
+            payment_method: { type: 'upi' }
+          }
+        })
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const zohoSvc = createZohoPayService({ fetchImpl: mockFetch });
+  const epochSession = await zohoSvc.createPaymentSession({
+    accountId: '60098163935',
+    clientId: '1000.CID',
+    clientSecret: 'CSEC',
+    refreshToken: '1000.REF',
+    amount: 300,
+    env: 'sandbox'
+  });
+  assert.equal(epochSession.expiryTime, 1800000000 * 1000, 'Should normalize epoch seconds to milliseconds');
+  assert.equal(zohoSvc.verifyWebhookSignature({ rawBody: '{}', signatureHeader: 't=abc,v=' + '0'.repeat(64), webhookSigningKey: 'k' }), false);
+
+  const whKey = 'wh_test_key_retry';
+  const { app } = createApp({ store, fetchImpl: mockFetch });
+  const seller = {
+    id: 'seller_wh_retry',
+    email: 'retry@test.com',
+    brandName: 'Retry Shop',
+    upiId: 'retry@icici',
+    zohoPay: {
+      enabled: true,
+      env: 'sandbox',
+      accountId: '60098163935',
+      apiKey: '1003.key',
+      clientId: '1000.CID',
+      clientSecret: encryptSecret('CSEC'),
+      refreshToken: encryptSecret('1000.REF'),
+      webhookSigningKey: encryptSecret(whKey)
+    }
+  };
+  await store.createSeller(seller);
+
+  const order = {
+    id: 'ord_retry_1',
+    token: 'tok_retry_1',
+    ref: 'RET-001',
+    storeRef: 'RET-001',
+    sellerId: seller.id,
+    amount: 300,
+    payableAmount: 300,
+    currency: 'INR',
+    status: 'PENDING',
+    zohoSessionId: 'ps_retry_1'
+  };
+  await store.createOrder(order);
+
+  const server = app.listen(0);
+  const port = server.address().port;
+
+  try {
+    // 1. Unsigned Developer Space ping succeeds, unsigned payment event still blocked
+    const pingRes = await fetch(`http://127.0.0.1:${port}/api/webhook/zoho`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    assert.equal(pingRes.status, 200);
+    assert.equal((await pingRes.json()).status, 'PING_OK');
+
+    const unsignedPayRes = await fetch(`http://127.0.0.1:${port}/api/webhook/zoho`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event_type: 'payment.succeeded', event_object: { payment: { payment_id: 'forged' } } })
+    });
+    assert.equal(unsignedPayRes.status, 400);
+
+    // 2. Signed non-order / test event matching seller account_id acknowledges with 200
+    const nonOrderBody = JSON.stringify({ event_type: 'payout.paid', account_id: '60098163935', event_object: { payout: { payout_id: 'po_1' } } });
+    const nonOrderRes = await fetch(`http://127.0.0.1:${port}/api/webhook/zoho`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Zoho-Webhook-Signature': buildWebhookSig(nonOrderBody, whKey)
+      },
+      body: nonOrderBody
+    });
+    assert.equal(nonOrderRes.status, 200);
+
+    // 3. payment.failed checks session -> leaves order PENDING while session in_progress
+    const failBody = JSON.stringify({
+      event_type: 'payment.failed',
+      account_id: '60098163935',
+      event_object: {
+        payment: { payment_id: 'pay_fail_1', status: 'failed', payments_session_id: 'ps_retry_1', amount: '300.00' }
+      }
+    });
+    const failRes = await fetch(`http://127.0.0.1:${port}/api/webhook/zoho`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Zoho-Webhook-Signature': buildWebhookSig(failBody, whKey)
+      },
+      body: failBody
+    });
+    assert.equal(failRes.status, 200);
+    const stillPending = await store.findOrderByIdentifier(order.id);
+    assert.equal(stillPending.status, 'PENDING');
+    assert.equal(stillPending.activity.some(a => a.type === 'PAYMENT_ATTEMPT_FAILED'), true);
+
+    // 4. Subsequent payment.failed arriving after session succeeded settles the order cleanly
+    sessionCheckMode = 'succeeded';
+    const failAfterWinRes = await fetch(`http://127.0.0.1:${port}/api/webhook/zoho`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Zoho-Webhook-Signature': buildWebhookSig(failBody, whKey)
+      },
+      body: failBody
+    });
+    assert.equal(failAfterWinRes.status, 200);
+    const settledOrder = await store.findOrderByIdentifier(order.id);
+    assert.equal(settledOrder.status, 'PAID');
+    assert.equal(settledOrder.utr, 'pay_later_ok_1');
+  } finally {
+    await new Promise(r => server.close(r));
+    await store.close();
+    cleanup();
+  }
+});

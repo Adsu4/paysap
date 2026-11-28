@@ -343,22 +343,41 @@ document.addEventListener('DOMContentLoaded', () => {
       if (typeof window.ZPayments !== 'function') {
         throw new Error('Zoho checkout script is still loading. Please try again.');
       }
-      const instance = new window.ZPayments({
-        account_id: sessionData.accountId,
-        domain: 'IN',
-        otherOptions: {
-          api_key: sessionData.apiKey,
-          ...(sessionData.isTestMode ? { is_test_mode: true } : {})
-        }
-      });
-      const result = await instance.openCheckout({
-        amount: sessionData.amount,
-        currency_code: sessionData.currencyCode || 'INR',
-        payments_session_id: sessionData.paymentsSessionId,
-        description: sessionData.description || `Order #${orderRef()}`,
-        ...(currentOrder.address?.fullName || currentOrder.customerName ? { name: currentOrder.address?.fullName || currentOrder.customerName } : {}),
-        ...(currentOrder.address?.phone || currentOrder.customerPhone ? { phone: currentOrder.address?.phone || currentOrder.customerPhone } : {})
-      });
+      const customerName = currentOrder.address?.fullName || currentOrder.customerName || '';
+      const rawPhone = String(currentOrder.address?.phone || currentOrder.customerPhone || '').replace(/\D/g, '');
+      const customerPhone = rawPhone.length === 10 ? `+91${rawPhone}` : (rawPhone ? `+${rawPhone}` : '');
+      const addressOption = (customerName || customerPhone)
+        ? {
+            address: {
+              ...(customerName ? { name: customerName } : {}),
+              ...(customerPhone ? { phone: customerPhone } : {})
+            }
+          }
+        : {};
+
+      let instance;
+      let result;
+      try {
+        instance = new window.ZPayments({
+          account_id: sessionData.accountId,
+          domain: 'IN',
+          otherOptions: {
+            api_key: sessionData.apiKey,
+            ...(sessionData.isTestMode ? { is_test_mode: true } : {})
+          }
+        });
+        result = await instance.requestPaymentMethod({
+          amount: sessionData.amount,
+          currency_code: sessionData.currencyCode || 'INR',
+          payments_session_id: sessionData.paymentsSessionId,
+          business: currentOrder.brandName || 'Store',
+          description: sessionData.description || `Order #${orderRef()}`,
+          ...addressOption
+        });
+      } finally {
+        try { instance?.close?.(); } catch { /* Ignore teardown close error. */ }
+        try { instance?.destroy?.(); } catch { /* Ignore teardown destroy error. */ }
+      }
       if (result?.payment_id) {
         setPaymentStatus('Confirming your payment…', 'Verifying your payment directly with Zoho Payments.');
         const verifyRes = await request(endpoint + '/zoho-verify', {
@@ -366,7 +385,7 @@ document.addEventListener('DOMContentLoaded', () => {
           headers: headers({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({
             payment_id: result.payment_id,
-            payment_session_id: result.payment_session_id || sessionData.paymentsSessionId,
+            payment_session_id: result.payment_session_id || result.payments_session_id || sessionData.paymentsSessionId,
             signature: result.signature || ''
           })
         });
@@ -379,7 +398,11 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     } catch (err) {
       const msg = err?.message || 'Payment window was closed.';
-      setPaymentStatus(/cancel|closed/i.test(msg) ? 'Payment not completed' : 'Could not complete payment', /cancel|closed/i.test(msg) ? 'Click below whenever you are ready to complete your payment.' : msg);
+      const dismissed = err?.code === 'widget_closed' || /cancel|closed/i.test(msg);
+      setPaymentStatus(
+        dismissed ? 'Payment not completed' : 'Could not complete payment',
+        dismissed ? 'Click below whenever you are ready to complete your payment.' : msg
+      );
       checkPayment(false);
     } finally {
       zohoInFlight = false;

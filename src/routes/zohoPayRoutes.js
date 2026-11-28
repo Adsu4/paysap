@@ -1,7 +1,7 @@
 const express = require('express');
 const crypto = require('crypto');
 const { decryptSecret, encryptSecret } = require('../config/env');
-const { amountInPaise, sanitizePublicOrder, hasCustomerSession } = require('../utils/security');
+const { amountInPaise, sanitizePublicOrder, hasCustomerSession, addOrderActivity } = require('../utils/security');
 const { expireOrder, findCheckoutOrder, settleOrder } = require('../services/orderService');
 const { extractToken } = require('../middleware/auth');
 
@@ -21,11 +21,14 @@ function createZohoPayRoutes({ store, auth, zohoPayService }) {
     };
   }
 
-  function getZohoRedirectUri(req) {
-    const origin = process.env.APP_URL
+  function getAppOrigin(req) {
+    return process.env.APP_URL
       ? process.env.APP_URL.replace(/\/+$/, '')
       : `${req.protocol}://${req.get('host')}`;
-    return `${origin}/api/auth/zoho/callback`;
+  }
+
+  function getZohoRedirectUri(req) {
+    return `${getAppOrigin(req)}/api/auth/zoho/callback`;
   }
 
   function formatPublicSettings(cfg, req) {
@@ -41,7 +44,7 @@ function createZohoPayRoutes({ store, auth, zohoPayService }) {
       hasSigningKey: Boolean(safe.signingKey),
       hasWebhookSigningKey: Boolean(safe.webhookSigningKey),
       redirectUri: req ? getZohoRedirectUri(req) : '/api/auth/zoho/callback',
-      webhookUrl: req ? `${req.protocol}://${req.get('host')}/api/webhook/zoho` : '/api/webhook/zoho'
+      webhookUrl: req ? `${getAppOrigin(req)}/api/webhook/zoho` : '/api/webhook/zoho'
     };
   }
 
@@ -260,6 +263,37 @@ function createZohoPayRoutes({ store, auth, zohoPayService }) {
     }
   });
 
+  /** Settle an order idempotently using an authoritative Zoho payment record. */
+  async function settleOrderWithZohoPayment(orderId, sellerId, { payment, paymentId, via, reason }) {
+    const paidPaise = amountInPaise(payment?.amount);
+    const method = zohoPayService.formatPaymentMethod(payment);
+
+    return store.withTransaction(async tx => {
+      const freshOrder = await tx.findOrderByIdentifier(orderId, sellerId);
+      if (!freshOrder) return { error: 'Order not found.', status: 404 };
+      if (freshOrder.status === 'PAID') return { duplicate: true, order: freshOrder };
+
+      const orderPaise = amountInPaise(freshOrder.payableAmount ?? freshOrder.amount);
+      if (paidPaise === null || paidPaise !== orderPaise) {
+        return { error: 'Payment amount does not match this order.', status: 400 };
+      }
+
+      const duplicate = paymentId ? await tx.findPaidOrderByUtr(sellerId, paymentId, freshOrder.id) : null;
+      if (duplicate) {
+        return { error: 'This payment ID has already been allocated to another order.', status: 409 };
+      }
+
+      const ok = await settleOrder(tx, freshOrder, {
+        utr: paymentId || null,
+        method,
+        via,
+        reason
+      });
+      if (!ok) return { error: 'Order could not be settled (check stock or status).', status: 409 };
+      return { order: freshOrder };
+    });
+  }
+
   // Verify checkout widget response (HMAC signature + server-side Zoho payment fetch)
   router.post('/api/orders/:tokenOrRef/zoho-verify', async (req, res, next) => {
     try {
@@ -317,30 +351,11 @@ function createZohoPayRoutes({ store, auth, zohoPayService }) {
         return res.status(409).json({ error: `Payment is not completed yet (status: ${payment.status || 'unknown'}).` });
       }
 
-      const paidPaise = amountInPaise(payment.amount);
-      const orderPaise = amountInPaise(order.payableAmount ?? order.amount);
-      if (paidPaise === null || paidPaise !== orderPaise) {
-        return res.status(400).json({ error: 'Payment amount does not match this order.' });
-      }
-
-      const method = zohoPayService.formatPaymentMethod(payment);
-
-      const settled = await store.withTransaction(async tx => {
-        const freshOrder = await tx.findOrderByIdentifier(order.id, seller.id);
-        if (!freshOrder) return { error: 'Order not found.', status: 404 };
-        if (freshOrder.status === 'PAID') return { order: freshOrder };
-
-        const duplicate = await tx.findPaidOrderByUtr(seller.id, paymentId, freshOrder.id);
-        if (duplicate) return { error: 'This payment ID has already been allocated to another order.', status: 409 };
-
-        const ok = await settleOrder(tx, freshOrder, {
-          utr: paymentId,
-          method,
-          via: 'zoho_checkout',
-          reason: 'Verified via Zoho Payments API'
-        });
-        if (!ok) return { error: 'Order could not be settled (check stock or status).', status: 409 };
-        return { order: freshOrder };
+      const settled = await settleOrderWithZohoPayment(order.id, seller.id, {
+        payment,
+        paymentId,
+        via: 'zoho_checkout',
+        reason: 'Verified via Zoho Payments API'
       });
 
       if (settled.error) {
@@ -364,11 +379,23 @@ function createZohoPayRoutes({ store, auth, zohoPayService }) {
       const eventType = String(payload.event_type || payload.event_name || '').toLowerCase();
       const payment = payload.event_object?.payment || payload.data?.payment || payload.payment || null;
 
-      if (!signatureHeader || !req.rawBody) {
+      if (!req.rawBody) {
         return res.status(400).json({ error: 'Missing Zoho webhook signature header or raw payload.' });
       }
 
-      // Resolve order by session ID, metadata, or reference_id
+      // Allow Zoho Developer Space unsigned URL reachability pings without mutating orders.
+      if (!signatureHeader) {
+        const hasEventData = Boolean(payment || payload.event_object || eventType.startsWith('payment.') || eventType.startsWith('refund.'));
+        if (!hasEventData) {
+          return res.status(200).json({
+            status: 'PING_OK',
+            note: 'Webhook endpoint is reachable. Signed events are required for order updates.'
+          });
+        }
+        return res.status(400).json({ error: 'Missing Zoho webhook signature header or raw payload.' });
+      }
+
+      // Resolve order by metadata, reference_id, or payment session ID
       let order = null;
       const metaList = Array.isArray(payment?.meta_data) ? payment.meta_data : [];
       const tokenMeta = metaList.find(m => m && m.key === 'order_token')?.value;
@@ -378,23 +405,32 @@ function createZohoPayRoutes({ store, auth, zohoPayService }) {
       if (candidateId) {
         order = await store.findOrderByIdentifier(candidateId);
       }
-      if (!order && payment?.payments_session_id) {
+
+      let matchedSeller = order ? await store.findSellerById(order.sellerId) : null;
+      const payloadAccountId = String(payload.account_id || payment?.account_id || '').trim();
+
+      if (!order && (payment?.payments_session_id || payloadAccountId)) {
         const sellers = await store.listSellers();
         for (const s of sellers) {
-          if (String(s.zohoPay?.accountId) !== String(payload.account_id || '') && payload.account_id) continue;
-          const orders = await store.listOrdersBySeller(s.id);
-          order = orders.find(o => o.zohoSessionId === payment.payments_session_id);
-          if (order) break;
+          if (payloadAccountId && String(s.zohoPay?.accountId || '') !== payloadAccountId) continue;
+          if (!matchedSeller && s.zohoPay?.webhookSigningKey) matchedSeller = s;
+          if (payment?.payments_session_id) {
+            const orders = await store.listOrdersBySeller(s.id);
+            order = orders.find(o => o.zohoSessionId === payment.payments_session_id);
+            if (order) {
+              matchedSeller = s;
+              break;
+            }
+          }
         }
       }
 
-      if (!order) {
+      if (!matchedSeller) {
         return res.status(404).json({ error: 'Matching order not found for Zoho webhook.' });
       }
 
-      const seller = await store.findSellerById(order.sellerId);
-      const creds = decryptZohoCredentials(seller?.zohoPay);
-      if (!seller?.zohoPay?.enabled || !creds.webhookSigningKey) {
+      const creds = decryptZohoCredentials(matchedSeller.zohoPay);
+      if (!creds.webhookSigningKey) {
         return res.status(400).json({ error: 'Zoho webhook signing key is not configured for this merchant.' });
       }
 
@@ -408,39 +444,76 @@ function createZohoPayRoutes({ store, auth, zohoPayService }) {
       }
 
       const paymentStatus = String(payment?.status || '').toLowerCase();
+
+      // Zoho fires payment.failed per attempt while a session remains active: check the session before acting.
+      if (eventType === 'payment.failed' || ['failed', 'failure'].includes(paymentStatus)) {
+        const paymentsSessionId = payment?.payments_session_id || order?.zohoSessionId || '';
+        let sessionStatus = null;
+        if (order && order.status === 'PENDING' && paymentsSessionId && creds.accountId && creds.clientId && creds.clientSecret && creds.refreshToken) {
+          try {
+            const session = await zohoPayService.getPaymentSession({ ...creds, paymentsSessionId });
+            sessionStatus = String(session?.status || session?.session_status || '').toLowerCase() || null;
+            const sessionPayments = Array.isArray(session?.payments) ? session.payments : [];
+            const succeededInSession = sessionPayments.find(p => ['succeeded', 'success', 'captured', 'paid'].includes(String(p?.status || '').toLowerCase()));
+            const resolvedPaymentId = succeededInSession?.payment_id || (['succeeded', 'success', 'paid', 'completed'].includes(sessionStatus || '') ? session?.payment_id : '');
+            const resolvedPayment = succeededInSession?.amount
+              ? succeededInSession
+              : (resolvedPaymentId ? await zohoPayService.getPayment({ ...creds, paymentId: resolvedPaymentId }) : null);
+            if (resolvedPayment && matchedSeller.zohoPay?.enabled) {
+              const paymentId = String(resolvedPayment.payment_id || resolvedPaymentId || '').trim();
+              const settled = await settleOrderWithZohoPayment(order.id, matchedSeller.id, {
+                payment: resolvedPayment,
+                paymentId,
+                via: 'zoho_webhook_session_check',
+                reason: 'Confirmed succeeded payment via Zoho session check'
+              });
+              if (settled.order) {
+                return res.status(200).json({
+                  status: 'SUCCESS',
+                  duplicate: Boolean(settled.duplicate),
+                  orderRef: order.storeRef || order.ref
+                });
+              }
+            }
+          } catch (_) {
+            sessionStatus = 'lookup_unavailable';
+          }
+
+          await store.withTransaction(async tx => {
+            const freshOrder = await tx.findOrderByIdentifier(order.id, matchedSeller.id);
+            if (!freshOrder || freshOrder.status !== 'PENDING') return;
+            addOrderActivity(freshOrder, 'PAYMENT_ATTEMPT_FAILED', 'zoho_webhook', {
+              paymentId: payment?.payment_id || null,
+              paymentsSessionId: paymentsSessionId || null,
+              sessionStatus
+            });
+            await tx.saveOrder(freshOrder);
+          });
+        }
+        return res.status(200).json({ status: 'ACKNOWLEDGED', ignored: eventType || paymentStatus, sessionStatus });
+      }
+
       if (eventType !== 'payment.succeeded' && !['succeeded', 'success'].includes(paymentStatus)) {
         return res.status(200).json({ status: 'ACKNOWLEDGED', ignored: eventType || paymentStatus });
       }
 
-      const paidPaise = amountInPaise(payment?.amount);
-      const orderPaise = amountInPaise(order.payableAmount ?? order.amount);
-      if (paidPaise === null || paidPaise !== orderPaise) {
-        return res.status(400).json({ error: 'Amount mismatch between Zoho webhook and order payable amount.' });
+      if (!order) {
+        return res.status(200).json({ status: 'ACKNOWLEDGED', ignored: 'unmatched_order' });
+      }
+      if (!matchedSeller.zohoPay?.enabled) {
+        return res.status(400).json({ error: 'Zoho Payments is not enabled for this merchant.' });
       }
 
-      const paymentId = String(payment.payment_id || payload.event_id || '').trim();
-      const method = zohoPayService.formatPaymentMethod(payment);
-
-      const settled = await store.withTransaction(async tx => {
-        const freshOrder = await tx.findOrderByIdentifier(order.id, seller.id);
-        if (!freshOrder) return { error: 'Order missing during settlement.' };
-        if (freshOrder.status === 'PAID') return { duplicate: true, order: freshOrder };
-
-        const duplicate = paymentId ? await tx.findPaidOrderByUtr(seller.id, paymentId, freshOrder.id) : null;
-        if (duplicate) return { error: 'Payment ID already allocated to another order.' };
-
-        const ok = await settleOrder(tx, freshOrder, {
-          utr: paymentId || null,
-          method,
-          via: 'zoho_webhook',
-          reason: 'Verified via Zoho Payments webhook'
-        });
-        if (!ok) return { error: 'Order could not be settled.' };
-        return { order: freshOrder };
+      const paymentId = String(payment?.payment_id || payload.event_id || '').trim();
+      const settled = await settleOrderWithZohoPayment(order.id, matchedSeller.id, {
+        payment,
+        paymentId,
+        via: 'zoho_webhook',
+        reason: 'Verified via Zoho Payments webhook'
       });
 
       if (settled.error) {
-        return res.status(409).json({ error: settled.error });
+        return res.status(settled.status === 400 ? 400 : 409).json({ error: settled.error });
       }
 
       res.status(200).json({

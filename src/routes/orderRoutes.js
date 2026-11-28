@@ -442,7 +442,9 @@ function createOrderRoutes({ store, auth, triggerBankingPoller }) {
         };
         if (order.status !== 'PAID') order.currentStep = 'REDIRECTED_TO_PAYMENT';
         changed = true;
-        setTimeout(() => { triggerBankingPoller(); }, 1000);
+        if (process.env.DISABLE_BANK_POLLING !== '1') {
+          setTimeout(() => { triggerBankingPoller(); }, 1000);
+        }
       }
 
       if (changed) await store.saveOrder(order);

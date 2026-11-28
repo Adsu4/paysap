@@ -53,6 +53,33 @@ function createZohoPayService({ fetchImpl = globalThis.fetch } = {}) {
     }
   }
 
+  /** Execute an authenticated request against Zoho Payments API with timeout handling. */
+  async function zohoApiRequest({ accountId, clientId, clientSecret, refreshToken, env = 'production', path, method = 'GET', body, errorPrefix = 'Zoho Payments API error' }) {
+    const accessToken = await getAccessToken({ accountId, clientId, clientSecret, refreshToken, env });
+    const url = `${getApiBaseUrl(env)}${path}?account_id=${encodeURIComponent(accountId)}`;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12000);
+
+    try {
+      const response = await fetchImpl(url, {
+        method,
+        headers: {
+          Authorization: `Zoho-oauthtoken ${accessToken}`,
+          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {})
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        signal: controller.signal
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data?.message || `${errorPrefix} (${response.status})`);
+      }
+      return data;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
   async function createPaymentSession({
     accountId,
     clientId,
@@ -68,46 +95,62 @@ function createZohoPayService({ fetchImpl = globalThis.fetch } = {}) {
       throw new Error('Zoho accountId and a valid positive amount are required.');
     }
 
-    const accessToken = await getAccessToken({ accountId, clientId, clientSecret, refreshToken, env });
-    const baseUrl = getApiBaseUrl(env);
-    const url = `${baseUrl}/paymentsessions?account_id=${encodeURIComponent(accountId)}`;
-
-    const payload = {
-      amount: Number(amount).toFixed(2),
-      currency,
-      ...(description ? { description: String(description).slice(0, 500) } : {}),
-      ...(Array.isArray(metaData) && metaData.length ? { meta_data: metaData } : {})
-    };
-
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 12000);
-
-    try {
-      const response = await fetchImpl(url, {
-        method: 'POST',
-        headers: {
-          Authorization: `Zoho-oauthtoken ${accessToken}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(payload),
-        signal: controller.signal
-      });
-      const data = await response.json();
-      const session = data?.payments_session;
-      if (!response.ok || !session?.payments_session_id) {
-        throw new Error(data?.message || `Failed to create Zoho payment session (${response.status})`);
-      }
-
-      return {
-        paymentsSessionId: session.payments_session_id,
-        amount: session.amount,
-        currency: session.currency || currency,
-        createdTime: session.created_time || Date.now(),
-        expiryTime: session.expiry_time || (Date.now() + 14 * 60 * 1000)
-      };
-    } finally {
-      clearTimeout(timeout);
+    const data = await zohoApiRequest({
+      accountId,
+      clientId,
+      clientSecret,
+      refreshToken,
+      env,
+      path: '/paymentsessions',
+      method: 'POST',
+      body: {
+        amount: Number(amount).toFixed(2),
+        currency,
+        ...(description ? { description: String(description).slice(0, 500) } : {}),
+        ...(Array.isArray(metaData) && metaData.length ? { meta_data: metaData } : {})
+      },
+      errorPrefix: 'Failed to create Zoho payment session'
+    });
+    const session = data?.payments_session;
+    if (!session?.payments_session_id) {
+      throw new Error(data?.message || 'Failed to create Zoho payment session');
     }
+
+    const rawExpiry = Number(session.expiry_time);
+    const expiryTime = Number.isFinite(rawExpiry) && rawExpiry > 0
+      ? (rawExpiry < 1e12 ? rawExpiry * 1000 : rawExpiry)
+      : (Date.now() + 14 * 60 * 1000);
+
+    return {
+      paymentsSessionId: session.payments_session_id,
+      amount: session.amount,
+      currency: session.currency || currency,
+      createdTime: session.created_time || Date.now(),
+      expiryTime
+    };
+  }
+
+  /** Retrieve an online Zoho payment session to verify its authoritative status. */
+  async function getPaymentSession({ accountId, clientId, clientSecret, refreshToken, paymentsSessionId, env = 'production' }) {
+    if (!accountId || !paymentsSessionId) {
+      throw new Error('Zoho accountId and paymentsSessionId are required.');
+    }
+
+    const data = await zohoApiRequest({
+      accountId,
+      clientId,
+      clientSecret,
+      refreshToken,
+      env,
+      path: `/paymentsessions/${encodeURIComponent(paymentsSessionId)}`,
+      method: 'GET',
+      errorPrefix: 'Failed to fetch Zoho payment session'
+    });
+    const session = data?.payments_session || data;
+    if (!session) {
+      throw new Error(data?.message || 'Failed to fetch Zoho payment session');
+    }
+    return session;
   }
 
   async function getPayment({ accountId, clientId, clientSecret, refreshToken, paymentId, env = 'production' }) {
@@ -115,30 +158,21 @@ function createZohoPayService({ fetchImpl = globalThis.fetch } = {}) {
       throw new Error('Zoho accountId and paymentId are required.');
     }
 
-    const accessToken = await getAccessToken({ accountId, clientId, clientSecret, refreshToken, env });
-    const baseUrl = getApiBaseUrl(env);
-    const url = `${baseUrl}/payments/${encodeURIComponent(paymentId)}?account_id=${encodeURIComponent(accountId)}`;
-
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 12000);
-
-    try {
-      const response = await fetchImpl(url, {
-        method: 'GET',
-        headers: {
-          Authorization: `Zoho-oauthtoken ${accessToken}`
-        },
-        signal: controller.signal
-      });
-      const data = await response.json();
-      const payment = data?.payment || data?.payments?.[0] || null;
-      if (!response.ok || !payment) {
-        throw new Error(data?.message || `Failed to fetch Zoho payment (${response.status})`);
-      }
-      return payment;
-    } finally {
-      clearTimeout(timeout);
+    const data = await zohoApiRequest({
+      accountId,
+      clientId,
+      clientSecret,
+      refreshToken,
+      env,
+      path: `/payments/${encodeURIComponent(paymentId)}`,
+      method: 'GET',
+      errorPrefix: 'Failed to fetch Zoho payment'
+    });
+    const payment = data?.payment || data?.payments?.[0] || null;
+    if (!payment) {
+      throw new Error(data?.message || 'Failed to fetch Zoho payment');
     }
+    return payment;
   }
 
   function verifyCheckoutSignature({ paymentId, paymentSessionId, signingKey, signature }) {
@@ -170,7 +204,7 @@ function createZohoPayService({ fetchImpl = globalThis.fetch } = {}) {
       if (k === 'v') receivedHex = v;
     }
 
-    if (!timestamp || !/^[a-f0-9]{64}$/i.test(receivedHex)) {
+    if (!/^\d{10,16}$/.test(timestamp) || !/^[a-f0-9]{64}$/i.test(receivedHex)) {
       return false;
     }
 
@@ -252,6 +286,7 @@ function createZohoPayService({ fetchImpl = globalThis.fetch } = {}) {
     buildAuthorizationUrl,
     exchangeAuthorizationCode,
     createPaymentSession,
+    getPaymentSession,
     getPayment,
     verifyCheckoutSignature,
     verifyWebhookSignature,
