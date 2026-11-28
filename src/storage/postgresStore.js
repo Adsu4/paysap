@@ -60,7 +60,8 @@ function mapSellerRow(row, bankingRow, salesmenRows) {
       stockAccess: Boolean(sm.stock_access),
       createdAt: new Date(sm.created_at).toISOString()
     })),
-    ...(bankingAutomation ? { bankingAutomation } : {})
+    ...(bankingAutomation ? { bankingAutomation } : {}),
+    ...(row.zoho_pay ? { zohoPay: row.zoho_pay } : {})
   };
 }
 
@@ -148,6 +149,13 @@ function mapOrderRow(row) {
     steps: row.steps || {},
     activity: Array.isArray(row.activity) ? row.activity : [],
     currentStep: row.current_step || 'WAITING_FOR_USER',
+    ...(row.zoho_session_id ? { zohoSessionId: row.zoho_session_id } : {}),
+    ...(row.zoho_session_amount_paise !== null && row.zoho_session_amount_paise !== undefined
+      ? { zohoSessionAmountPaise: Number(row.zoho_session_amount_paise) }
+      : {}),
+    ...(row.zoho_session_expires_at !== null && row.zoho_session_expires_at !== undefined
+      ? { zohoSessionExpiresAt: Number(row.zoho_session_expires_at) }
+      : {}),
     createdAt: new Date(row.created_at).toISOString()
   };
   return normalizeOrderSteps(order);
@@ -187,13 +195,19 @@ class PostgresStore {
   }
 
   async init() {
-    const migrationPath = path.join(__dirname, '..', '..', 'migrations', '001_initial_schema.sql');
-    if (fs.existsSync(migrationPath)) {
-      const sql = fs.readFileSync(migrationPath, 'utf8');
-      await this.pool.query(sql);
-      await this.pool.query(
-        `INSERT INTO schema_migrations (version) VALUES ('001_initial_schema') ON CONFLICT (version) DO NOTHING`
-      );
+    const migrations = [
+      ['001_initial_schema', path.join(__dirname, '..', '..', 'migrations', '001_initial_schema.sql')],
+      ['002_zoho_pay', path.join(__dirname, '..', '..', 'migrations', '002_zoho_pay.sql')]
+    ];
+    for (const [version, migrationPath] of migrations) {
+      if (fs.existsSync(migrationPath)) {
+        const sql = fs.readFileSync(migrationPath, 'utf8');
+        await this.pool.query(sql);
+        await this.pool.query(
+          'INSERT INTO schema_migrations (version) VALUES ($1) ON CONFLICT (version) DO NOTHING',
+          [version]
+        );
+      }
     }
   }
 
@@ -267,14 +281,15 @@ class PostgresStore {
 
   async createSeller(seller) {
     await this.db.query(
-      `INSERT INTO sellers (id, email, password_hash, salt, brand_name, owner_name, brand_category, phone, upi_id, theme_id, brand_color, store_location, store_instagram, store_logo, assurance_text, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+      `INSERT INTO sellers (id, email, password_hash, salt, brand_name, owner_name, brand_category, phone, upi_id, theme_id, brand_color, store_location, store_instagram, store_logo, assurance_text, zoho_pay, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17)`,
       [
         seller.id, seller.email, seller.passwordHash, seller.salt, seller.brandName, seller.ownerName || null,
         seller.brandCategory || 'Retail & Goods', seller.phone || '', seller.upiId,
         seller.themeId || 'lavender', seller.brandColor || '#4f46e5', seller.storeLocation || null,
         seller.storeInstagram || null, seller.storeLogo || null,
         seller.assuranceText || 'Payment goes directly to the store. Contact the store for delivery help.',
+        seller.zohoPay ? JSON.stringify(seller.zohoPay) : null,
         seller.createdAt || new Date().toISOString()
       ]
     );
@@ -287,13 +302,14 @@ class PostgresStore {
     await this.db.query(
       `UPDATE sellers SET email=$2, password_hash=$3, salt=$4, brand_name=$5, owner_name=$6, brand_category=$7,
        phone=$8, upi_id=$9, theme_id=$10, brand_color=$11, store_location=$12, store_instagram=$13, store_logo=$14,
-       assurance_text=$15, updated_at=NOW() WHERE id=$1`,
+       assurance_text=$15, zoho_pay=$16::jsonb, updated_at=NOW() WHERE id=$1`,
       [
         seller.id, seller.email, seller.passwordHash, seller.salt, seller.brandName, seller.ownerName || null,
         seller.brandCategory || 'Retail & Goods', seller.phone || '', seller.upiId,
         seller.themeId || 'lavender', seller.brandColor || '#4f46e5', seller.storeLocation || null,
         seller.storeInstagram || null, seller.storeLogo || null,
-        seller.assuranceText || 'Payment goes directly to the store. Contact the store for delivery help.'
+        seller.assuranceText || 'Payment goes directly to the store. Contact the store for delivery help.',
+        seller.zohoPay ? JSON.stringify(seller.zohoPay) : null
       ]
     );
     await this._syncSalesmen(seller.id, seller.salesmen || []);
@@ -668,7 +684,8 @@ class PostgresStore {
         payment_method=$8, payment_ref=$9, utr=$10, customer_reported_utr=$11, customer_reported_at=$12,
         paid_at=$13, verified_via=$14, match_reason=$15, fulfillment_issue=$16, is_out_of_stock=$17,
         stock_decremented=$18, address=$19::jsonb, dispatch_status=$20, tracking_number=$21, cancelled_at=$22,
-        expires_at=$23, refund_details=$24::jsonb, steps=$25::jsonb, activity=$26::jsonb, current_step=$27
+        expires_at=$23, refund_details=$24::jsonb, steps=$25::jsonb, activity=$26::jsonb, current_step=$27,
+        zoho_session_id=$28, zoho_session_amount_paise=$29, zoho_session_expires_at=$30
        WHERE id=$1`,
       [
         order.id, order.customerSessionKey || null, order.customerName || '', order.customerPhone || '',
@@ -679,7 +696,8 @@ class PostgresStore {
         Boolean(order.stockDecremented), order.address ? JSON.stringify(order.address) : null,
         order.dispatchStatus || 'PENDING', order.trackingNumber || null, order.cancelledAt || null,
         order.expiresAt || null, order.refundDetails ? JSON.stringify(order.refundDetails) : null,
-        JSON.stringify(order.steps || {}), JSON.stringify(order.activity || []), order.currentStep || 'WAITING_FOR_USER'
+        JSON.stringify(order.steps || {}), JSON.stringify(order.activity || []), order.currentStep || 'WAITING_FOR_USER',
+        order.zohoSessionId || null, order.zohoSessionAmountPaise ?? null, order.zohoSessionExpiresAt ?? null
       ]
     );
     return order;
